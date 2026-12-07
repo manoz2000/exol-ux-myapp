@@ -1,0 +1,237 @@
+---
+description: Profile options — defineProfileOption, levels, getProfileOption, useProfileOption
+globs: src/**/*.ts,src/**/*.tsx
+alwaysApply: false
+---
+
+# Profile options
+
+A profile option is a named, permanent, typed setting whose value is resolved down a hierarchy —
+most specific level first. An `admin` or `profile_admin` sets its value at the levels the option
+allows at `/admin/settings/profile-options`; a user may set their own value when the option permits
+it. Server and client code read the resolved value synchronously, typed by the option's key.
+
+## What it is not for
+
+| Need | Use instead |
+|---|---|
+| A module Wayvo sells to the deploying organization | `features.*`, set from the deploy portal |
+| Hiding unfinished work until it is released | A release flag (`.cursor/rules/feature-flags.mdc`) |
+| Access control | Roles. A profile option is not a security boundary between users |
+| Secrets | Config / secret references. Values are readable by every `profile_admin` and may reach the browser |
+
+## One-time setup in this app
+
+1. Run core's `migrations/*_profile_options.sql`. It arrives on `pnpm install` — this app's
+   `postinstall` (`scripts/post-install.js`) copies every core migration into `migrations/` and
+   skips files the app already has, so nothing is copied by hand. Run `pnpm migrate` (or let app
+   startup apply it). Until it has run, options fall back to their code defaults and the server
+   logs one warning — nothing breaks. Once the table exists, the shared values are loaded at boot,
+   and a database error while loading them fails boot (core's `docs/consumer-setup/boot-upgrade.md`). Definitions are never written to the database: the
+   catalogue page reads them from this build's code.
+2. Add the admin pages — consumers do not inherit core's routes:
+
+```tsx
+// src/app/(secure)/admin/settings/profile-options/page.tsx
+import { ProfileOptionsPage } from '@wayvo-ai/core/ui/admin';
+
+export default function Page() {
+  return <ProfileOptionsPage />;
+}
+```
+
+```tsx
+// src/app/(secure)/admin/settings/profile-options/option/page.tsx
+import { ProfileOptionDetailPage } from '@wayvo-ai/core/ui/admin';
+
+export default function Page() {
+  return <ProfileOptionDetailPage />;
+}
+```
+
+   The detail route is **static** — `option/page.tsx`, never `[optionKey]/page.tsx`. The option key
+   travels in the query string (`/admin/settings/profile-options/option?key=core.timezone`) because
+   every key contains a dot, and core's proxy 404s any request whose last path segment looks like a
+   file with a non-allowlisted extension, before Next routes anything. A `[optionKey]` route is
+   therefore unreachable for every option.
+
+   The sidebar entry stays hidden until the app passes `profileOptions` on `ServerConfig` (an empty
+   array counts) — add these pages in the same PR as `profileOptions:`.
+3. Add the typed-keys opt-in (below) and the two page wrappers together so a first option compiles
+   and is reachable in the same change.
+
+## Declare
+
+```ts
+// src/lib/server/init/profile-options.ts — already in this app; `APP_PROFILE_OPTIONS` starts out empty
+import { defineProfileOption, type ProfileOptionDefinition } from '@wayvo-ai/core/common';
+
+export const APP_PROFILE_OPTIONS = [
+  defineProfileOption({
+    key: 'acme.export_max_rows',
+    description: 'Most rows a single export may contain.',
+    type: 'number',
+    min: 1,
+    max: 100_000,
+    default: 1000,
+    levels: ['app', 'role'],
+  }),
+  defineProfileOption({
+    key: 'acme.row_density',
+    description: 'How tightly table rows are packed.',
+    type: 'enum',
+    options: [
+      { value: 'compact', label: 'Compact' },
+      { value: 'cozy', label: 'Cozy' },
+    ],
+    default: 'cozy',
+    levels: ['app', 'role', 'user'],
+    userEditable: true,
+    // Required for `useProfileOption`: without it the value never reaches the browser.
+    client: true,
+  }),
+] as const satisfies ProfileOptionDefinition[];
+```
+
+```ts
+// src/lib/server/init/server-config.ts
+import { APP_PROFILE_OPTIONS } from './profile-options';
+export const serverConfig: ServerConfig = { …, profileOptions: APP_PROFILE_OPTIONS };
+```
+
+Key format `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$`, at most 128 characters. An app's keys must NOT
+start with `core.`. `description`, `type`, `default` and `levels` (non-empty) are required.
+`userEditable` requires `'user'` in `levels`. A bad definition fails boot.
+
+### `options`: three forms (`enum` only)
+
+```ts
+options: [{ value: 'compact', label: 'Compact' }, { value: 'cozy', label: 'Cozy' }]  // typed union
+options: listIanaTimeZones                          // sync, browser-safe loader; value type string
+options: { datasource: 'DZEntities', value: 'id', label: 'internalName', filters?: [...] }  // value type string
+```
+
+The DataSource form is the equivalent of Oracle's SQL-validated option: the admin page and the
+Preferences form use `getOptions(search)` / `getOptionForValue(value)` over `/api/ds`, so a writer
+picks only what they may see. The server re-queries that DataSource **as the writer** before saving
+— a value is validated as the writer, never as the target user. Two consequences, by design:
+
+- **A DataSource reference can dangle.** Resolution is synchronous from the snapshot and cannot
+  re-check the database. If the row is deleted later, `getProfileOption` still returns the stored
+  id, and this app treats it as any id without a foreign key — the admin page shows "(not found)".
+- An admin can set another user's value to something that user cannot see. Handle it in the app.
+
+## Levels
+
+General to specific: `site`, `app`, `role`, `user`.
+
+- **`site` is core-only.** This app's own options may use `app`, `role`, `user` only — Site is
+  `app_id = 'core'` and reserved for `core.*` options.
+- **`levels` is type-checked.** A misspelt level (`'roles'`) or an empty list is a compile error on
+  the property. Two rules depend on the rest of the definition — `site` only on `core.*` options,
+  and `userEditable: true` needs `'user'` in `levels` — and `defineProfileOption` reports those by
+  returning the definition TYPED AS THE RULE, so `APP_PROFILE_OPTIONS = […] satisfies
+  ProfileOptionDefinition[]` fails quoting it. Keep level lists literal: `['app', 'role'] as const`
+  for a shared constant, never `: ProfileLevelId[]`, which widens the tuple and switches both
+  checks off. Boot validation still checks all of it at run time.
+- **`app_id` of a value row is computed on the server**, never taken from a client: `'core'` for a
+  `user` row of a `core.*` option (time zone, date format, … are set once on a shared schema, not
+  per app); this app otherwise.
+- **Role rows are ranked per option.** When a user holds two roles this app has set values for, an
+  admin-set `rank` on that option's own role rows decides which wins — the order lives on the
+  option, not on `wv_roles`.
+
+## Read
+
+```ts
+// Server: actions, routes, jobs. Synchronous, typed.
+import { assertProfileOption, getProfileOption } from '@wayvo-ai/core/server';
+const maxRows = getProfileOption('acme.export_max_rows', session); // User → Role → App → Site → default
+assertProfileOption('acme.some_boolean_option', session); // throws UserError unless true
+
+// Client — `client: true` options only, for DISPLAY, not enforcement. An option declared WITHOUT
+// `client: true` (such as `acme.export_max_rows` above) returns `undefined` here.
+import { useProfileOption } from '@wayvo-ai/core/ui/components';
+const density = useProfileOption('acme.row_density');
+```
+
+`getProfileOption` **throws** — not a safe default — before the registry exists (module scope, e.g.
+inside `buildTeams()`) and for a key that is not registered: unlike a flag, a typed option has no
+safe value without its definition, and both cases fail the same way in dev as in production so they
+surface the first time the code runs. Without a session the user and role levels are skipped (a job
+with no user gets App → Site → default).
+
+**A scheduled job or workflow step that HAS a user resolves the same answer a request does.** The
+session core builds for it carries that user's own values, loaded on the job's transaction client
+after the SCIM deactivation gate, so `getProfileOption(key, jobSession)` in a step matches what the
+same call returns in a route. Don't re-read `wv_profile_option_values` yourself to "make a job
+agree" — and don't assume App → Site → default for a job that names a user.
+
+The client value is a snapshot from the user's last `getUserSession` and is for DISPLAY ONLY — a
+profile option is never an access-control boundary. It is stale between session refreshes, and it is
+whatever the browser now holds, so every decision with a consequence (a limit, a permission-shaped
+toggle, a branch that writes) must be made on the server, with `assertProfileOption` or by comparing
+`getProfileOption(key, session)` itself. Use the client value to render, the server value to act.
+
+`userEditable` options need no page work once the Profile Settings page is enabled
+(`core.show_profile_settings`, default `false`): they appear on `/user/profile` automatically.
+
+## Typed keys (opt in once per app)
+
+Add this file and every key this app passes to core is checked against the options it declares,
+with autocomplete. The point is REMOVAL: deleting a `defineProfileOption` then turns each forgotten
+`getProfileOption('…')` / `useProfileOption('…')` into a compile error instead of a value that
+silently falls back.
+
+```ts
+// src/types/profile-options.d.ts — already in this app
+import type { APP_PROFILE_OPTIONS } from '@/lib/server/init/profile-options';
+
+declare module '@wayvo-ai/core/common' {
+  interface ProfileOptionRegistry {
+    options: typeof APP_PROFILE_OPTIONS;
+  }
+}
+```
+
+- Nothing to maintain by hand: the union comes from `APP_PROFILE_OPTIONS`. Do NOT annotate it
+  `const APP_PROFILE_OPTIONS: ProfileOptionDefinition[] = […]` — that widens every key to `string`
+  and silently turns the checking off again. Keep `satisfies ProfileOptionDefinition[]`.
+- Core's own options are included by their exact keys. A read of a `core.*` option that a later
+  core removes stops compiling when you bump core.
+- An app with the file and an empty `APP_PROFILE_OPTIONS` accepts only core's keys.
+- **Typecheck cold.** As with flags, `pnpm typecheck` must run `--incremental false`: the
+  augmentation lands on a barrel a caller of `getProfileOption` never imports, so a warm run can
+  pass with a removed option's read still in place.
+
+## Tests
+
+```ts
+import { resetProfileOptionsForTests, setProfileOptionsForTests } from '@wayvo-ai/core/server';
+beforeEach(() => setProfileOptionsForTests({ 'acme.export_max_rows': 50 }));
+afterEach(() => resetProfileOptionsForTests());
+```
+
+## Rules
+
+- **Never delete the value row of a registered option.** Unset is `value: null` (the admin page's
+  "Unset" action); SQL `NULL` means unset and a set `value` is never JSON `null`. Do not add a
+  delete grant to `ProfileOptionValuesDS`-backed UI.
+- **The one exception: an option removed from the code.** Its stored values show on the catalogue
+  page as "not in code" and are never evaluated. "Delete values" removes only this app's own rows
+  (App, Role, and User rows of a non-`core.*` option); Site rows and the User rows of a `core.*`
+  option are shared by every app on the database and are kept.
+- **The code default must be the most restrictive value**, for any option that limits what a user
+  can do. An invalid row, a missing context key, a missing table, and "no snapshot yet" all resolve
+  to the default — a limit fails closed only if its default is the restrictive one.
+- **Not access control.** Gate the server path, not just the UI; a profile option's client value
+  travels with the session and is stale between refreshes.
+- **The Profile Settings page is OFF by default.** Core's `core.show_profile_settings` (boolean,
+  default `false`, every level, not `userEditable`) decides whether `/user/profile` (profile,
+  preferences, security) and its link in the user menu are shown. Until an admin turns it on (Site or
+  App for everybody, for some roles, or for one user) on `/admin/settings/profile-options`, users
+  cannot reach the Preferences form, so `userEditable` options can only be set for them by an admin.
+- **Never at module scope.** Same failure mode as reading a flag too early, except a profile option
+  throws instead of silently returning a default.
+- The key literal in `useProfileOption('…')` ships in the client bundle. A key name must not carry
+  a secret, and neither may a `client: true` value.

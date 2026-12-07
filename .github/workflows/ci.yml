@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: 'pnpm'
+
+      # @wayvo-ai/core comes from the tarball in vendor/, so the install needs no registry token.
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Run typecheck
+        run: pnpm typecheck
+
+      - name: Run linter
+        run: pnpm lint:all
+
+      # The `browser` Vitest project (`*.browser.test.tsx`) runs in real Chromium. Installed after
+      # `pnpm install` so the browser build matches the pinned `playwright` version.
+      - name: Install Chromium for browser tests
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run tests
+        run: CI=true pnpm test

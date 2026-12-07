@@ -1,0 +1,86 @@
+---
+description: Choosing between the View + Staging two-store pattern and the Same Store pattern for edit flows
+globs: src/app/**/*.tsx, src/lib/server/ds/defs/**/*.ts
+alwaysApply: false
+---
+
+# Store Staging Patterns
+
+Two ways to structure an edit flow. `useStore` configuration itself: `store-pattern.mdc`.
+
+| Aspect | View + Staging | Same Store |
+|--------|----------------|------------|
+| Stores | 2 (view store + staging store) | 1 |
+| DataSources | Different (view for display, table for writes) | One (table or view) |
+| Save | `stageStore.save()`, then refresh the view store | `store.save()` (table updates itself) |
+| Cancel | `stageStore.resetStore()` only | `store.resetStore()` |
+| Complexity | Higher (two stores to coordinate) | Lower |
+
+**Use View + Staging when** the table shows a read-only database view (joins, aggregations), writes go
+to a different table than the one displayed, or rows are staged and validated before final processing
+(uploads, imports, ETL).
+
+**Use Same Store** — the default — when the same DataSource is read and written: ordinary CRUD,
+configuration and master data. It is simpler and needs no manual refresh.
+
+## Pattern 1: View + Staging
+
+The page holds both stores; the table reads the view store, the form edits through the staging store.
+
+```typescript
+export default function PageContent() {
+  const viewStore = useItemsVStore();     // view DataSource
+  const stageStore = useItemsStgStore();  // staging-table DataSource
+  return (
+    <>
+      <UploadForm viewStore={viewStore} stageStore={stageStore} onComplete={handleComplete} />
+      <Table store={viewStore} />
+    </>
+  );
+}
+
+function UploadForm({ viewStore, stageStore, onComplete }: Props) {
+  const handleSave = async () => {
+    await stageStore.save();
+    const rowId = viewStore.currentRowId();
+    if (rowId) viewStore.refreshRow(rowId);  // REQUIRED: the view doesn't see the staging save
+    onComplete();
+  };
+  const handleCancel = () => {
+    stageStore.resetStore();  // only the staging store; the view store was never modified
+  };
+}
+```
+
+Pitfalls: forgetting the view refresh after the save (the table shows stale data — use `refreshRow`
+for the edited row or `refresh()` for the whole query); resetting the view store on cancel
+(unnecessary).
+
+Typical DataSources: a `src/lib/server/ds/defs/<area>/<Name>VDS.ts` view paired with a
+`<Name>StgDS.ts` staging table.
+
+## Pattern 2: Same Store
+
+Pass one store to both the table and the form:
+
+```typescript
+export default function UsersPageContent() {
+  const store = useUsersStore();
+  return <PageLayoutTemplate store={store} editForm={<EditForm store={store} />} />;
+}
+```
+
+`await store.save()` updates the rows and the table re-renders; don't `refresh()` after it. Cancel is
+`store.resetStore()`. Calling the store hook twice (`useUsersStore()` in the table and again in the
+form) is fine: same alias + DataSource + page returns the same instance.
+
+References in the `@wayvo-ai/core` repo: `src/app/(secure)/admin/access/users/page-content.tsx`,
+`src/components/core/page/edit-popup.tsx`, `src/components/core/page/page-layout-template.tsx`; store
+methods in `src/lib/core/client/store.ts`.
+
+## Testing
+
+- View + Staging: the view store refreshes after the staging save; on cancel the staging store resets
+  and the view store keeps its rows; the full flow form → staging → save → view refresh.
+- Same Store: the table updates after save with no extra refresh; cancel reverts; one store instance
+  throughout.

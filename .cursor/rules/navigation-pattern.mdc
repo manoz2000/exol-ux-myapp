@@ -1,0 +1,100 @@
+---
+description: Sidebar navigation — the ServerTeam tree (oneLevelNav, modules, pageGroups), how a page's URL is composed, detail routes, and the landing page
+globs: src/components/sidebar/**/*.ts, src/app/page.tsx
+alwaysApply: false
+---
+
+# Navigation Pattern
+
+An app's navigation is a list of **teams** (`ServerTeam`), passed as `teams` on `ServerConfig`
+(apps keep one file per team under `src/components/sidebar/modules/` and list them in
+`src/components/sidebar/moduleIndex.ts`). The same declarations draw the sidebar and decide who may
+open each URL: a page that no entry governs is refused, so **every new page gets an entry here**.
+What `requires`, `hidden`, `hiddenWhen` and `flag` mean on an entry is in `page-pattern.mdc` §9.
+
+## The shape
+
+```typescript
+import type { ServerTeam } from '@wayvo-ai/core/ui/navigation';
+import { APP_PERMISSIONS as P } from '@/lib/common/permissions';
+
+export const appPortal: ServerTeam = {
+  name: 'Operations',        // the team's name: the team switcher, and the label over oneLevelNav
+  logo: 'MiniLogo',
+  teamPath: '',              // prefix of the oneLevelNav pages only
+  // Flat links, no grouping. URL = teamPath + pagePath.
+  oneLevelNav: [
+    { title: 'Dashboard', pagePath: '/dashboard', icon: 'LayoutDashboard', requires: P.dashboard.view },
+  ],
+  // Grouped links. URL = modulePath + groupPath + pagePath (teamPath is NOT part of it).
+  modules: [
+    {
+      title: 'Orders',       // rendered as the section label above its groups
+      modulePath: '/orders',
+      pageGroups: [
+        {
+          title: 'Fulfilment', // a collapsible group
+          groupPath: '/fulfilment',
+          icon: 'Package',
+          isExpanded: true,
+          pages: [
+            // /orders/fulfilment/shipments, and /orders/fulfilment/shipments/<id> (see "Detail routes")
+            { title: 'Shipments', pagePath: '/shipments', icon: 'Truck', requires: P.shipments.view },
+          ],
+        },
+      ],
+    },
+  ],
+};
+```
+
+- **Paths are concatenated as written**, so each part starts with `/` or is the empty string. A
+  page file lives where its URL says: `/orders/fulfilment/shipments` is
+  `src/app/(secure)/…/orders/fulfilment/shipments/page.tsx` (route groups in parentheses add nothing
+  to the URL).
+- `module.title` is always shown, as the section label. A team with one module still shows it:
+  name it for what the section holds, not after the app.
+- `modulePath` and `groupPath` may be `''`. A group with `groupPath: '/inbound'` under
+  `modulePath: ''` gives `/inbound/<page>`.
+- `oneLevelNav` and `modules` are both required; pass `[]` for the one the team does not use. The
+  label over `oneLevelNav` is the team's `menuTitle`, else its `name`.
+- `icon` is a name from core's sidebar icon set (the `SidebarIcon` type lists them; the type
+  checker refuses an unknown one).
+- A team the user picked stays the active one while the URL is under its `teamPath` or one of its
+  `modulePath`s.
+
+## Detail routes
+
+Access is decided by the most specific declared path the URL is under, by path segment:
+`/orders/fulfilment/shipments` governs `/orders/fulfilment/shipments/42`, not
+`/orders/fulfilment/shipments-archive`.
+
+- A `[id]` route **under its list's path** needs no entry: the list's entry admits it, with the
+  list's `requires`.
+- A detail page that lives elsewhere (`/orders/shipment-detail/[id]`), or one that needs a
+  different permission from its list, gets its own entry with `hidden: true`: declared for access,
+  not shown as a link.
+- In `oneLevelNav`, a hidden entry may set `parentPagePath` to the `pagePath` of the visible entry
+  that should stay highlighted while it is open.
+
+## The landing page
+
+Nothing in the navigation marks a page as "home". Three places decide where a user lands:
+
+| Where | Decides |
+|---|---|
+| The app's `src/app/page.tsx` | where `/` redirects |
+| `homeHref` on `AppProvider` (the secure layout): a path, or `(session) => path` | where the header logo goes; `/home` when omitted |
+| The first visible entry of a team (`oneLevelNav` first, then modules in order) | where the team switcher lands |
+
+To change the landing page, point the first two at the new page (keep the path in one constant),
+give that page its navigation entry, and turn the old landing page into a redirect. `/home` is
+exempt from the access check; any other landing page is governed by its entry like every page, so
+choose one every user of the app may open, or decide per session in `homeHref`.
+
+## Checklist
+
+- [ ] Entry added for the page, with `requires` (a permission from the app's tree, or `AUTHENTICATED`)
+- [ ] The composed URL equals the page file's route
+- [ ] Detail route covered: under its list's path, or its own `hidden: true` entry
+- [ ] Opened as a user without the permission: the link is gone and the URL is refused

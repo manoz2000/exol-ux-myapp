@@ -1,0 +1,76 @@
+[package]
+name = "wayvo-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+description = "Wayvo Rust service — embeddings + KB document ingestion. Exol fork: GCS only, AWS and Azure code removed."
+
+[dependencies]
+# HTTP + async runtime
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1.53", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["trace"] }
+hyper = "1.11"
+
+# Tracing / logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+# Serde / JSON
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+
+# Postgres + pgvector
+tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-serde_json-1", "with-chrono-0_4"] }
+tokio-postgres-rustls = "0.14"
+rustls = "0.23"
+rustls-native-certs = "0.8"
+# SHA-256 of the pinned Postgres server certificate (WAYVO_RS_PG_TLS_PIN_SHA256)
+sha2 = "0.11"
+bb8 = "0.9"
+bb8-postgres = "0.9"
+pgvector = { version = "0.4", features = ["postgres"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# GCP — official google-cloud-rust client. ADC covers Workload Identity,
+# service-account keys and external-account (federation) configs.
+google-cloud-storage = "1.18"
+
+# ML — Candle nomic-bert
+candle-core = "0.11"
+candle-nn = "0.11"
+candle-transformers = "0.11"
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+
+# Document parsing
+pdfium-render = "0.9"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
+
+# Utilities
+dotenvy = "0.15"
+anyhow = "1.0"
+thiserror = "2.0"
+subtle = "2.6"
+bytes = "1.12"
+futures = "0.3"
+regex = "1.13"
+
+memory-stats = "1.2"
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["test-util", "macros"] }
+pretty_assertions = "1.4"
+google-cloud-auth = "1.16"  # anonymous credentials for the GCS mock-server tests
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1   # candle is painfully slow at opt-level=0

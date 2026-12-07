@@ -1,0 +1,87 @@
+---
+description: Defining Metrics — code-defined parameterized queries with declared columns and a render spec
+globs: ["src/lib/server/metrics/**", "**/metrics/*.ts"]
+alwaysApply: false
+---
+
+# Metric pattern
+
+Use `defineMetric` for any reusable, parameterized, read-only query that pages or the Command
+Center should be able to run without the model writing SQL.
+
+```ts
+import { z } from 'zod';
+import { defineMetric } from '@wayvo-ai/core/common';
+
+export const openIncidentsByRegion = defineMetric({
+  id: 'open_incidents_by_region',            // snake_case, stable — renaming breaks pinned widgets
+  name: 'Open incidents by region',
+  description: 'Count of open incidents grouped by region. Answers "open incidents", "incidents per region".',
+  requires: AUTHENTICATED,                    // or a permission (permissions-pattern.mdc)
+  params: z.object({ from: z.iso.date().optional().describe('Start date, YYYY-MM-DD') }),
+  columns: [{ name: 'region', type: 'Text' }, { name: 'open_count', type: 'Number' }],
+  query: { sql: `SELECT region, COUNT(*) AS open_count FROM acme_incidents
+                  WHERE (:from::date IS NULL OR opened_at >= :from::date) GROUP BY region` },
+  render: { type: 'bar', x: 'region', y: 'open_count' },
+  commandCenter: { domains: ['acme'], synonyms: ['open tickets'] },   // omit = page-only
+});
+```
+
+Rules:
+- Requires `features.metrics.enabled: true` (env `WAYVO_METRICS_ENABLED`). Off by default: no
+  `metricsEmbeddingRefresh` job, no `runMetric` chat tool, the metric actions are inert, and the
+  metrics migrations are skipped (`-- requires-feature: metrics`; the embedding one needs `metrics,
+  commandCenter`, and a comma list means every named feature must be on). Definitions are still
+  validated at boot.
+- `:name` placeholders are bound, never interpolated. `::type` casts are left alone. Every
+  placeholder needs a param and every param must be used (boot fails otherwise).
+- Declare every output column; rows missing a declared column fail with `shape`.
+- `render` must reference declared columns. Anything the five built-in types cannot express is
+  `{ type: 'custom', component }` registered via `configureMetrics({ components })`.
+- Optional `views: ['table', 'stat', 'bar', 'line', 'pie']` (any subset) lists the alternate views a
+  caller may ask for by name; omit to offer every view the columns support, `[]` for none. Each
+  entry must derive from `render` + `columns` (`deriveMetricRender`) or boot fails. The chat tool
+  asks for a view by name — the model never picks columns.
+- Dates are ISO strings in params, never `Date`.
+- `params` must convert to JSON Schema: it is shown on the metric pages and advertised to chat and
+  MCP callers. No `.transform()` and no non-JSON types (`z.date()`,
+  `z.custom()`) — boot fails naming the metric. Accept the wire value (`z.coerce.number()`,
+  `z.iso.date()`, `z.enum(...)`) and convert it inside `query.fn`.
+- `id` is capped at 128 characters and `name` at 256 (the `wv_metrics` column widths), a
+  `commandCenter.synonyms` entry at 256. Boot fails past those, rather than a usage count, a skip
+  record or the embedding job failing later with a raw Postgres 22001.
+- Boot writes nothing to `wv_metrics`: definitions are read from the in-process registry. A
+  `commandCenter` metric's embedding is computed by the `metricsEmbeddingRefresh` job (every five
+  minutes, on a worker process). Until it has embedded a new or changed `name` / `description` /
+  `synonyms`, chat matches that metric only literally (by name or synonym), never by an embedding of
+  the old text. Locally, run the job from `/admin/operations/jobs` with worker mode on
+  (`WAYVO_SERVER_MODES=web,api,worker`).
+- Function form (`query: { fn }`) gets `{ client, session, params, maxRows }` and must apply
+  `maxRows` itself — the service's post-hoc cap protects the caller, not the database. The whole
+  function is raced against the 120 s budget; losing it fails the metric with `timeout` and
+  destroys the connection — which is why a function metric always runs on a dedicated client the
+  service checks out (a supplied `readOnlyClient` is honoured only for the SQL form).
+- A pinned metric widget's snapshot is redacted for viewers who cannot run the metric, the
+  `DashboardWidgets` DataSource refuses filters, match and sort that read `snapshot` content (so a
+  count or an empty page cannot leak restricted rows; only `empty` / `notempty` pass), and a metric whose
+  `requires` is a permission can only be pinned to the pinner's own private dashboard.
+- Param descriptions are copied verbatim by the model, so spell out the real accepted values (or
+  use `z.enum`, which the prompt renders as "one of: …" and validation enforces). Never invent an
+  example: a hint of `e.g. "NA-01"` was passed straight through and the metric answered $0.
+- An optional filter that matches nothing must not read as zero. Anchor the query on the dimension
+  table and add `HAVING COUNT(dim.id) > 0` so an unknown code returns no row (rendered as "—") while
+  a real but empty entity still returns 0 — `COALESCE(SUM(...), 0)` alone hides the difference.
+- One metric, one shape. `view` only re-plots the same rows, so a stat can never be "broken down".
+  Author a companion breakdown metric, cross-reference the two in their descriptions ("for a
+  per-warehouse breakdown use …"), and give the companion synonyms that match the terse follow-ups
+  people actually type ("by warehouse") — literal name/synonym hits rank ahead of embedding hits.
+- Verify enumerated values (statuses, types, codes) against live data, not schema comments or seed
+  scripts: app tools add their own (a PO approval flow writes `approved` / `rejected`), and a filter
+  built from the comment silently drops those rows.
+- Register the array on `ServerConfig.metrics` in `src/lib/server/init/server-config.ts`. Core owns execution, the requirement check, caps, and pages.
+- Register `metricsPortal` from `@wayvo-ai/core/server/sidebar` in the app's `teams` (or add your
+  own nav entry for the mount path) — `checkPageAccess` blocks unregistered paths. Push it only when
+  `features.metrics.enabled` is on (mirror core's `buildTeams`); with the flag off the pages behind it
+  are inert and the nav entry advertises an empty surface.
+- Optional `database: '<name>'` runs the query on a database from the `databases` config block instead of
+  the app's own (see `secondary-databases.mdc`). Boot fails on a name that is not configured.

@@ -1,0 +1,94 @@
+---
+description: Pattern for externalizing project-specific configuration from core to consuming projects
+globs:
+alwaysApply: false
+---
+
+# Configuration Externalization Pattern
+
+When core holds a value that should differ per consuming app (AWS resource names, GitHub repos,
+project URLs or endpoints, a per-project switch), core keeps only the **type** and each app supplies
+the **value**: on the server through `ServerConfig`, on the client through `AppProvider` props.
+
+```
+app config module ──► initializeServer(ServerConfig) ──► getServer(name).config   (server code)
+                  └─► <AppProvider {...props}>       ──► useAppContext()           (client code)
+```
+
+## In core
+
+These steps are made in the core repo and published; never patch around core inside one app.
+
+1. **Type** in `src/lib/core/common/types/<MyConfig>.ts`, exported from
+   `src/wayvo-exports/core/common/index.ts` (`export type { MyConfigMap } from …`). No values.
+2. **Server:** add the optional field to `ServerConfig` (`src/lib/core/server/ServerConfig.ts`).
+3. **Client:** add it to `AppContextValue` (`src/components/sidebar/app-context.ts`);
+   `AppProviderProps` (`app-provider.tsx`) extends `Partial<AppContextValue>`, so the prop follows.
+4. **Read it, and fail clearly when it is missing:**
+
+   ```typescript
+   // server
+   const config = getServer('myServerAction').config.myConfig;
+   if (!config) throw new UserError('Feature X needs myConfig in the app\'s ServerConfig.');
+
+   // client: one hook per config, used by the components
+   export function useMyConfig() {
+     const { myConfig } = useAppContext();
+     if (!myConfig) throw new Error('Feature X needs the myConfig prop on AppProvider.');
+     return myConfig;
+   }
+   ```
+
+5. Document it for the apps (core's `docs/consumer-setup/` or the relevant rule).
+
+## In the app
+
+```typescript
+// src/lib/config/my-config.ts
+import type { MyConfigMap } from '@wayvo-ai/core/common';
+export const myConfig: MyConfigMap = { KEY1: { name: 'key1', endpoint: 'https://example.com/key1', label: 'Key 1' } };
+
+// src/lib/server/init/server-config.ts
+const serverConfig: ServerConfig = { /* … */ myConfig };
+
+// src/app/(secure)/layout.tsx
+<AppProvider myConfig={myConfig}>{children}</AppProvider>   // AppProvider from @wayvo-ai/core/ui/providers
+```
+
+## Disabling workflow
+
+Workflow is opt-in per deployment:
+
+1. **YAML:** core's job registry adds the workflow jobs only when
+   `features.workflow` is `true` in `config/default.yml` (or an environment file such as
+   `config/production.yml`). Leave it unset or `false` and they are never scheduled.
+2. **Sidebar teams:** core does not gate teams by config. Pass a `teams` array on `ServerConfig`
+   without `workflowPortal`, e.g. `[adminPortal, commandCenterPortal]` from
+   `@wayvo-ai/core/server/sidebar`.
+3. **Layout:** omit `workflowPlugins` on `AppProvider`, or pass `[]`.
+
+DataSources and routes stay available; an app that wants them refused adds its own guards.
+
+## Natural language SmartSearch
+
+NL and voice search on table filter bars has three layers:
+
+1. **Deployment (opt-out):** allowed unless `features.naturalLanguageSearch: false`. Server:
+   `isNaturalLanguageSearchEnabled()`. Client: `naturalLanguageSearchEnabled` on `AppContext`. When
+   off, the parse action refuses with a `UserError` and the mode toggle never appears, whatever the
+   app or page says. `naturalLanguageSearchEnabled={true|false}` on `AppProvider` overrides the
+   config value (tests, special layouts).
+2. **App default:** `DEFAULT_ENABLE_NATURAL_LANGUAGE_SEARCH={true}` on `AppProvider` turns
+   it on for every page that passes no prop. Default `false`.
+3. **Per page:** `enableNaturalLanguageSearch` (and optionally `nlPlaceholder`) on
+   `PageLayoutTemplate`, `SmartSearch` or `TableFilters`; `false` opts a page out of an app default.
+
+Design and verification: core's `docs/superpowers/specs/2026-06-16-smart-search-voice-nl-design.md`.
+
+## Checklist
+
+- [ ] Type in `src/lib/core/common/types/`, exported from `@wayvo-ai/core/common`
+- [ ] Field on `ServerConfig` and on `AppContextValue`
+- [ ] Server code reads `getServer(…).config` and throws a clear `UserError` when it is missing
+- [ ] One client hook that throws when it is missing; components use the hook
+- [ ] Consumer documentation updated

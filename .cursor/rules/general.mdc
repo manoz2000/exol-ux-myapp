@@ -1,0 +1,355 @@
+---
+description: Wayvo project development guidelines
+globs:
+alwaysApply: true
+---
+
+# Wayvo Project Development Guidelines
+
+Stack: Next.js 16 (App Router), React 19, TypeScript strict, Shadcn UI + Radix UI, Tailwind CSS v4,
+valtio-based `useStore` (plus `useState` for local UI state), core's field components, Vitest +
+Playwright, Biome (not ESLint/Prettier for formatting), pnpm only, `@wayvo-ai/core` for shared code.
+
+## Project-specific rules
+
+This repo's own conventions live in **`.cursor/rules/project.mdc`** — read it before non-trivial
+work. Where it conflicts with a shared rule, `project.mdc` wins.
+
+Every other file in `.cursor/rules/` and `.cursor/skills/wayvo-*` / `.claude/skills/wayvo-*` is
+synced from `@wayvo-ai/core` (`core/.cursor/consumer/`) and **overwritten on each core release**.
+Never edit those files in an app: app-specific guidance goes in `project.mdc`; guidance every app
+needs goes in `core/.cursor/consumer/`.
+
+## Code Style
+
+### Package Imports
+
+Import core from its narrow entrypoints (never `@wayvo-ai/core/dist/...`):
+
+```typescript
+import { useStore, useQuery } from '@wayvo-ai/core/client';
+import { useRowValue, useRowAtId } from '@wayvo-ai/core/hooks';
+import { PageShell, PageLayoutTemplate, DataTableCell as TableCell, HeaderCell, Popup } from '@wayvo-ai/core/ui/components';
+import { TextInput, SelectInput, DateInputField } from '@wayvo-ai/core/ui/components';
+import { Button } from '@/components/ui/button'; // shadcn primitives: mapped to core's copy (below)
+import { isEmpty, cn, UserError, generateUUID } from '@wayvo-ai/core/common';
+import type { Store } from '@wayvo-ai/core/common';
+import { withDBSessionRoute } from '@wayvo-ai/core/server'; // server components/actions only
+import logger from '@wayvo-ai/core/server/logger';
+```
+
+If this repo has `src/components/core/page/page-shell.tsx`, `page.tsx` imports `PageShell` from
+`@/components/core/page/page-shell` (the app wrapper), not `@wayvo-ai/core/ui/components` — see
+`page-pattern.mdc` → "Importing `PageShell`".
+
+Project-specific code uses the `@/` alias (`@/components/my-component`,
+`@/lib/common/ds/types/module/MyType`).
+
+### shadcn/ui Components Live in Core
+
+`tsconfig.json` maps `@/components/ui/*` to `./node_modules/@wayvo-ai/core/dist/components/ui/*`, with
+no fallback to this repo's `src/`. shadcn code copied from the web
+(`import { Button } from '@/components/ui/button'`) therefore works unchanged and resolves to the
+single copy `@wayvo-ai/core` ships, the same module core's own components use.
+`src/test/import-boundaries.test.ts` fails if the mapping changes.
+
+- **Never add a shadcn component to this repo.** A file in `src/components/ui/` is never loaded
+  (shadowed if core ships one of that name, unresolvable if not), so `npx shadcn add` here produces
+  an import that fails to resolve. Add it to `@wayvo-ai/core`'s `src/components/ui/`, publish, and
+  bump core here.
+- **A variation for this app only** is an app component outside `src/components/ui/` (e.g.
+  `src/components/<feature>/`) that wraps core's.
+- Don't point the mapping at local files or add a `./src/components/ui/*` fallback to it.
+
+### TypeScript
+
+- `interface` for object shapes that may be extended; `type` for unions, intersections and utility
+  types.
+- No enums. Use const maps:
+
+  ```typescript
+  const STATUS = { Active: 'active', Inactive: 'inactive' } as const;
+  type Status = (typeof STATUS)[keyof typeof STATUS]; // 'active' | 'inactive'
+  ```
+
+### Naming, headers, exports
+
+- Descriptive names with auxiliary verbs (`isLoading`, `hasError`, `canSubmit`); event handlers
+  prefixed `handle`; directories kebab-case (`components/auth-wizard`); PascalCase components and
+  types; camelCase functions, variables and hooks.
+- Several action buttons sharing one handler: typed state (`savingStatus: 'Draft' | 'Sent' | null`),
+  not a boolean (see the `wayvo-ui-patterns` skill).
+- New source files start with `/* Copyright (c) 2024-present Wayvo Corp. */` (lint-staged adds it).
+- Export new components, functions, utilities and types; named exports for components (default only
+  for Next.js page files); update the relevant `index.ts` barrel.
+
+### Component File Structure
+
+```
+src/app/(secure)/module/feature/
+├── page.tsx                    # Entry point
+├── page-content.tsx            # Main content
+├── hooks/
+│   ├── use-store.ts            # Store hook
+│   └── use-feature-logic.ts    # Feature-specific hooks
+├── components/                 # Feature components
+└── types.ts                    # Feature-specific types (if needed)
+```
+
+## React 19 & Next.js 16
+
+- Most components are client components (`'use client'`) because of heavy interactivity; use Server
+  Components for layout shells and static content.
+- `PageShell` includes `ErrorBoundary` and `Suspense`; don't wrap children again.
+- Runtime APIs and params are async: `await cookies()`, `await headers()`, `await draftMode()`,
+  `const { id } = await params` (or React's `use(params)` in a client component), `await props.searchParams`.
+
+## Data Fetching
+
+1. **`useStore` with a DataSource** for CRUD, lists and tables (filtering, sorting, pagination) and
+   single-entity work where a DataSource exists. Prefer it to a custom `route.ts`. Full reference:
+   `store-pattern.mdc`.
+2. **Server action (`defineAction`) + `useQuery`** for aggregations and joins across tables,
+   dashboards and reports, multi-query business logic, anything that does not map to one DataSource.
+   Typed end to end, colocated with the page, cached and deduplicated by `useQuery`, permission
+   checked by the definition's `requires`.
+3. **API route (`route.ts`)** only for webhooks, public endpoints, external integrations needing
+   specific HTTP methods, and streamed file uploads/downloads.
+
+```typescript
+import { useStore } from '@wayvo-ai/core/client';
+import { useDBRows, useIsStoreLoading, useCurrentRowSync } from '@wayvo-ai/core/hooks';
+
+export function useEntityStore() {
+  return useStore<Entity>({
+    datasourceId: 'Entity',
+    page: 'entity-page',
+    alias: 'entity-list',
+    limit: 20,
+    autoQuery: true,
+    sort: { createdAt: -1 },
+  });
+}
+
+const store = useEntityStore();
+const rows = useDBRows(store);
+const isLoading = useIsStoreLoading(store);
+const row = useCurrentRowSync(store); // in forms: ALWAYS useCurrentRowSync, or the cursor jumps
+```
+
+### Server actions
+
+```typescript
+// src/app/(secure)/module/feature/action.ts
+import type { Session } from '@wayvo-ai/core/auth';
+import { AUTHENTICATED } from '@wayvo-ai/core/common';
+import { defineAction, type PgPoolClient } from '@wayvo-ai/core/server';
+import { z } from 'zod';
+
+export interface FeatureDashboardStats {
+  summary: { total: number; active: number };
+  items: Array<{ id: string; name: string }>;
+}
+
+export const getFeatureDashboardStats = defineAction({
+  name: 'getFeatureDashboardStats',
+  requires: AUTHENTICATED, // any signed-in user; or a permission (permissions-pattern.mdc)
+  input: z.tuple([z.string().optional().meta({ title: 'Filter' })]),
+  handler: async (client: PgPoolClient, session: Session, filterParam?: string): Promise<FeatureDashboardStats> => {
+    const result = await client.query(`SELECT ... WHERE user_name = $1 GROUP BY ...`, [session.user.userName]);
+    return { summary: { ... }, items: result.rows };
+  },
+});
+```
+
+Register it by adding it to its module's list in `src/lib/server/actions/<module>.ts`
+(`export const X_ACTIONS = [..., getFeatureDashboardStats] as const`, spread into `APP_ACTIONS` in
+`src/lib/server/actions/index.ts`); the requirement, rate limit and workflow-callability live on the
+definition. Call it from the client:
+
+```typescript
+import { useQuery } from '@wayvo-ai/core/client';
+
+const result = useQuery('getFeatureDashboardStats', optionalFilterParam);
+if (result.status === 'loading') return <LoadingSpinner />; // 'loading', not 'pending'
+if (result.status === 'error') return <ErrorDisplay error={result.error} />; // error may be a string
+const data: FeatureDashboardStats = result.data;
+```
+
+**Central registry vs `'use server'`.** Registered actions run through `POST /api/action` →
+`invokeAction` → the `defineAction` definition, not as Next.js Server Actions imported by the client.
+
+- **Never** put `'use server'` on a module containing a `defineAction({...})` call, or on a module
+  imported only by a `handler`. Next rejects any non-async-function export from a `'use server'`
+  module, and hundreds of such modules inflate the server-action manifest until the build fails with
+  `RangeError: Invalid string length`.
+- Handlers are **plain** functions: `(client, session, ...args)` for a tuple `input`,
+  `(client, session, input)` for an object `input`. Never pass `withDBSessionAction(...)` as a
+  `handler` (a different call path).
+- Client components never import those modules; they call `useQuery` / `useMutation` with the
+  `ActionName`. No codegen: the `input` schema is the only param validator, checked at call time.
+- Keep `'use server'` only on true RPC entry points imported by client code (`action-pattern.mdc` →
+  "Direct Next.js Server Actions").
+
+### API routes
+
+```typescript
+// src/app/api/webhooks/stripe/route.ts
+import { withDBSessionRoute } from '@wayvo-ai/core/server';
+
+export const POST = withDBSessionRoute(async function callback(client, session, req: Request) {
+  const body = await req.json();
+  return Response.json({ status: 'OK' });
+});
+
+export const runtime = 'nodejs';
+```
+
+`withDBSessionRoute` already returns errors through `createErrorResponse`. A hand-written try/catch
+returns `Response.json(createErrorResponse(e, session), { status: 500 })`, never raw `e.message`.
+
+## UI State and Dialogs
+
+- `useState` for local UI state (dialogs, toggles, inputs) not shared across components.
+- A valtio `proxy()` for UI state several components share: mutate the proxy
+  (`uiState.isDrawerOpen = true`), read with `useSnapshot(uiState)`.
+
+### Popup Component (Every Dialog)
+
+**Every dialog is a `Popup`** (`@wayvo-ai/core/ui/components`):
+add/edit forms, confirmations, previews (JSON, images, generated code), pickers and info boxes. Never
+use shadcn's `Dialog` / `DialogContent` / `DialogTrigger` from `@/components/ui/dialog` directly and
+never a hand-rolled `fixed inset-0` overlay; only `src/components/ui/` and `Popup` itself build on
+`Dialog`. `Popup` gives every dialog the same header, footer, sizing, drag and resize, focus trap and
+Escape-to-close.
+
+**Converting `Dialog` markup:**
+- `Popup` is open while rendered: `{open && <Popup onClose={() => setOpen(false)} …>}`, not `open={open}`.
+- No `DialogTrigger`: the trigger button sets state (`onClick={() => setOpen(true)}`).
+- `DialogTitle` / `DialogDescription` → `title` / `description` (strings); buttons beside the title
+  → `headerToolbar`. `DialogFooter` / `DialogClose` → `footer`, with buttons calling the close handler.
+- The body already scrolls and is padded (`px-6 pb-6`): drop wrapper padding and scroll containers.
+- A component taking `open` / `onOpenChange` can keep them and render `open && <Popup>` inside.
+
+**Props:** `title` (required), `description`, `onClose`, `footer`, `headerToolbar`, `width` /
+`height` (initial, px), `minWidth` / `minHeight`, `resizable` (default true), `fitContent`.
+
+**Sizing — `fitContent` by default.** The height then follows the content (no scrollbar, no empty
+space, even as a validation message or second step appears) and `height` is the cap past which the
+body scrolls: set it generously (`height={800}`; the viewport caps it too) and choose only `width`.
+Don't translate old `max-w-*` / `max-h-*` classes into a height. Leave `fitContent` off, with a fixed
+`height`, only when the body fills the height itself (a textarea or iframe with `h-full` /
+`flex-1`, a DataTable scrolling inside the dialog). Typical widths: small forms ~460-500, standard
+forms ~520-560, settings and pickers ~700-900. Dialogs bound to a store: `store-pattern.mdc`.
+
+### Input Fields
+
+Core's field components (`@wayvo-ai/core/ui/components`):
+`TextInput` (with `multiline` and `rows` for multi-line), `NumberInput`, `DateInputField` (label
+built in; a date by default, a date and time with `showTime`), `SelectInput`, `BooleanInput` (checkbox on a boolean; `YNInput` stores `'Y'`/`'N'`,
+`TFInput` `'T'`/`'F'`), `ComboboxInput` / `AsyncComboboxInput` (searchable).
+
+Prefer store binding (`store={store} attributeCode="fieldName"`: value, dirty state and errors come
+from the store); use controlled `value` / `onChange` only for custom logic (syncing two fields). To
+normalize on blur, pass `transformValue` to a store-backed `TextInput`, `NumberInput` or `DatePicker`
+(`transformValue={(v) => v?.trim().toLowerCase() ?? undefined}`).
+
+## Styling
+
+- Tailwind classes only (Biome sorts them); no inline styles or CSS files. Conditional classes with
+  `cn()` from `@/lib/utils`.
+- Every scrollable region (`overflow-auto`, `overflow-y-auto`, `overflow-x-auto`) adds
+  `scrollbar-thin scrollbar-track-transparent scrollbar-thumb-muted-foreground/20 hover:scrollbar-thumb-muted-foreground/40`
+  (`tailwind-scrollbar` plugin).
+- Form fields side by side in a grid: always `items-start` (`grid grid-cols-2 items-start gap-4`),
+  or fields of different heights (one with `helpText`) misalign.
+
+## Tools and Checks
+
+- With a browser tool, check UI you changed (dialog sizing, fields visible without scrolling, real
+  interactions) before calling the work done.
+- With a Postgres tool, use it read-only (debugging, checking migrations applied). Don't modify data
+  or apply migrations through it; the user runs migrations.
+- Before committing: `pnpm typecheck`, `pnpm lint:all`, `pnpm format`, `pnpm test --run` (`--run`
+  avoids watch mode; plain `pnpm test` watches).
+
+## Common Utilities
+
+- `@wayvo-ai/core/common`: `isEmpty()` / `isEmptyObject()`,
+  `deepEqual()`, `UserError` (user-facing errors).
+- `@/lib/utils`: `cn()`.
+- `@wayvo-ai/core/server`: `withDBSessionRoute`,
+  `createErrorResponse` (role-aware error JSON for `route.ts` catch blocks, as `/api/ds` uses).
+- `@wayvo-ai/core/server/logger`: `logger`.
+
+## Defensive Coding
+
+Fall back for possibly null/undefined values, especially in display code:
+`user.name || user.email || 'Unknown'`, `row.allocationPercent ?? 100`. Never
+`name.trim()` on a value that may be undefined.
+
+## DataSource Development
+
+### Hot reload (dev)
+
+In dev, a changed DataSource definition loads on the next request without a restart: core's
+`initializeServer` reloads every DataSource and clears their require cache. Restart after changing
+core package code (rebuild core first) or when a change is not picked up.
+
+### Joined/calculated fields
+
+Declare joins in the DataSource's `joins` array and point attributes at them with `joinAlias`. A
+column read from a joined table MUST be `calculated: true`. A join on another join names it in
+`dependsOn`.
+
+```typescript
+joins: [
+  { alias: 'pm', tableName: 'wv_users', joinType: 'LEFT', on: 'pm.user_name = x.project_manager' },
+  { alias: 'pmType', tableName: 'user_types', joinType: 'LEFT', on: 'pmType.id = pm.type_id', dependsOn: 'pm' },
+],
+attributes: [
+  { ...DefaultAttribute, code: 'projectManager', name: 'Project Manager', type: 'Reference',
+    column: 'project_manager', maxLength: 120, ref: { type: 'Text' }, joinAlias: 'pm' },
+  { ...DefaultAttribute, code: 'projectManagerName', name: 'Project Manager Name', type: 'Text',
+    column: 'pm.display_name', maxLength: 240, optional: true, joinAlias: 'pm', calculated: true },
+],
+```
+
+The older per-attribute form (`refAlias`, `refTableName`, `refWhereClause`, `refEquiJoin: false`) still
+works for a simple join to the main table only; use `joins` for anything nested.
+
+After adding DataSource fields, update the row type in `src/lib/common/ds/types/`.
+
+### Dates — timezone drift
+
+Show date-only values with UTC methods: `format(new Date('2024-01-01T00:00:00Z'), 'MMM yyyy')` gives
+"Dec 2023" in PST, while `d.getUTCMonth()` / `d.getUTCFullYear()` give "Jan 2024". Same for comparing
+dates across zones. Details: `date-handling.mdc`.
+
+## Common Gotchas
+
+### Click-Outside with Radix UI Portals
+
+Radix dropdowns (`ComboboxInput`, `SelectInput`, `Popover`) render in portals outside your
+container, so a click-outside-to-close handler must ignore them:
+
+```typescript
+function handleClickOutside(e: MouseEvent) {
+  if (containerRef.current?.contains(e.target as Node)) return;
+  const target = e.target as HTMLElement;
+  if (target.closest('[data-radix-popper-content-wrapper]') || target.closest('[role="listbox"]')) return;
+  handleCancel();
+}
+```
+
+## Don'ts
+
+- No `console.*` in server code: `import logger from '@wayvo-ai/core/server/logger'`. Client: no `console.log`; `console.info` / `warn` / `error` are allowed.
+- No `npm` or `yarn`; no `.css` files; no default exports for components; no TODOs or placeholders;
+  no `any` without need; no TypeScript enums.
+- Don't import from `uuid`: `generateUUID()` (UUIDv7) from `@wayvo-ai/core/common`.
+- Begin, commit and roll back transactions with `beginTransaction` / `commitTransaction` /
+  `rollbackTransaction` from `@wayvo-ai/core/server`, never a raw `client.query('BEGIN')`. Core's
+  audit log and audited DataSource posts check `isInTransaction(client)` and refuse to write on a
+  client whose transaction was opened with a raw `BEGIN`; a wrapper object around a connection is
+  linked with `linkTransactionAlias(wrapper, client)`.

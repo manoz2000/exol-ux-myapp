@@ -1,0 +1,32 @@
+---
+description: Governed analytics worlds — defining a world, its permissions, shared dimension cubes, mounting core's analytics pages
+globs: ["src/lib/analytics/worlds/**", "**/analytics/**/world.ts", "**/_ga/**"]
+alwaysApply: false
+---
+
+# Analytics world pattern
+
+Governed analytics is core's: the engine, its actions, its store (`wv_ga_*`) and its screens. An app supplies
+**worlds** (one business area each) and mounts the pages. Full guide: core's
+`docs/consumer-setup/governed-analytics.md`; worked example: the `wayvo-analytics-world` skill.
+
+- Build a world with `defineAnalyticsWorld` (`@wayvo-ai/core/server/analytics`) and register it on
+  `ServerConfig.analytics: { worlds, dimensions? }` with `features.governedAnalytics.enabled: true`. Boot fails when
+  the two disagree.
+- `requires` is the app permission that grants the world; `authorRequires` / `certifyRequires` scope authoring and
+  certifying to it. Users also need core's `core.governedAnalytics.view | author | certify`. Your app's own roles get
+  the core keys from your grant migration (app roles only: a `core.*` grant on a core role is inert).
+- The model is YAML people edit plus a checked-in generated module (`parseModelYaml`); a test checks they agree.
+  Nothing reads a file at run time.
+- `accessFor` returns `unrestricted`, `restricted` (an empty value list sees nothing; no keys at all is refused) or
+  `refused` with the words to show. It runs every request, inside the action's transaction.
+- Shared dimension cubes (`defineAnalyticsDimensions`): dimensions only, declared once, included by name; a world joins
+  to them and may only hide members. Member ids stay `<cube>.<member>` in every world.
+- Pages: one-line wrappers around `AnalyticsAskPage`, `AnalyticsBuilderPage`, `AnalyticsLibraryPage`,
+  `AnalyticsDashboardsPage`, `AnalyticsDashboardPage`, `AnalyticsRegistryPage` (`@wayvo-ai/core/ui/analytics`), after
+  `configureAnalytics({ basePath })`. Sidebar: `...analyticsPages()` in the group at that path. Styles:
+  `@import '@wayvo-ai/core/styles/analytics.css'`.
+- Seeds are insert-only migrations into `wv_ga_definitions` (`app_id`, `world_id`); never edit an applied one.
+- Scripts and world tests import only `@wayvo-ai/core/server/analytics` (it loads under plain Node), open a scope with
+  `runInAnalyticsScope({ appId, world, store, data })`, and scope raw store SQL with `$app` / `$world`. DB tests run on
+  a throwaway local database only; tests never call a model.

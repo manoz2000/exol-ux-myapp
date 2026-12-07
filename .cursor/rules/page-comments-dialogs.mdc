@@ -1,0 +1,102 @@
+---
+description: Page comments in sheets, popups and dialogs — data-wv-dialog, data-wv-dialog-record, usePageCommentDialogOpener
+globs: src/**/*.tsx
+alwaysApply: false
+---
+
+# Page comments in sheets, popups and dialogs
+
+Page comments (core's tools dock) pin review threads to page elements. A comment made inside a
+sheet, popup or dialog belongs to that dialog, not the record it showed: its pin shows whichever
+record the dialog has open. For the panel's **Go to** and a thread's **Previous / Next** to reopen
+the dialog, the page marks it and registers how to open and close it; otherwise the panel only says
+"Open … to see this comment".
+
+## What is already done for you
+
+- **`PageLayoutTemplate`'s edit form** (the `editForm` sheet or popup, the row-click "peek") is
+  marked and opened by core: key `edit:<store alias>`. It reopens the comment's row when the list
+  has it, else the current or first row.
+- **Tabs** made with core's `Tabs` (`@/components/ui/tabs`) or `PageTabs`: Go to records and
+  switches them. A homemade tab strip (buttons plus `useState` or `useURLStringState('tab', …)`, a
+  segmented control) is invisible: a comment on its panel does not record the tab, and an opener
+  inside that panel is not mounted while another tab shows. Mark it instead of rewriting it:
+
+  ```tsx
+  <div data-wv-tab-group="" data-wv-tab-active={tab} data-wv-tab-url-key="tab">   {/* url key only when the tab is in the URL hash */}
+    {options.map((o) => <button key={o} data-wv-tab={o} onClick={() => setTab(o)}>…</button>)}
+    <div data-wv-tab-panel={tab}>{/* the active panel's content */}</div>
+  </div>
+  ```
+
+  The panel must be inside the group element. With `data-wv-tab-url-key`, Go to writes the hash
+  param; without it, it clicks the `data-wv-tab` button.
+
+## What to add for any other sheet, popup or dialog
+
+Do it for every dialog a reviewer could comment in: a detail drawer, a peek sheet, an edit popup, a
+"why" or drill-down sheet. Skip a confirmation (`AlertDialog`, `confirmWithUser`), a picker that
+closes on choice, and anything that cannot be reopened later without user input (a wizard's step 3
+reached only by filling steps 1–2).
+
+1. **Mark the content** with a stable key, and the record it shows:
+
+   ```tsx
+   <SheetContent data-wv-dialog="appointment" data-wv-dialog-record={appointmentKey}>
+   ```
+
+   Core's `Popup` and `EditSheet` take the same as props: `dialogKey="…"`, `dialogRecord={…}`.
+   - The key names the dialog, not the record: a short kebab-case constant, unique on the page
+     (`order-peek`, `dashboard-appointment`). Export it from the dialog's file and import it where
+     the opener is registered, so the two cannot drift.
+   - The record is an id string (at most 128 characters) that the opener can turn back into "open
+     this one": a primary key, a row id, or a few ids joined with `|`. Leave it out when the dialog
+     shows no record (a settings popup).
+   - Put it on the dialog content itself (the element with `role="dialog"`) or an element inside it.
+
+2. **Register how to open and close it** in the component that owns the dialog's open state (the one
+   holding the `useState`, the URL state or the overlay store), so it exists only while that page is
+   mounted:
+
+   ```tsx
+   import { usePageCommentDialogOpener } from '@wayvo-ai/core/hooks';
+
+   usePageCommentDialogOpener(APPOINTMENT_SHEET_DIALOG, {
+     open: ({ record }) => {
+       const row = rows.find((candidate) => candidate.appointmentPk === record) ?? rows[0];
+       if (row) setOpen(row);
+     },
+     // Unsaved changes: return false and Go to stops here instead of throwing them away.
+     close: () => {
+       if (isDirty) return false;
+       setOpen(null);
+     },
+   });
+   ```
+
+   - **Always pass `close`.** Go to and Previous / Next close an open dialog ONLY through its
+     `close`, never with Esc (which could discard typed input). Without one, navigation stops with
+     "Close the open sheet or dialog first" (`open` alone is accepted, but navigation then stops).
+   - `close` closes it the way the dialog's own Cancel / Close does and returns `false` while the
+     form has unsaved changes (`store.isStoreDirty()` or the form's dirty flag). A read-only sheet
+     just closes.
+   - Open it the way the page's own button does: set the same state, write the same URL param, call
+     the same `openX()`. Never click DOM elements from the opener.
+   - When `record` is missing or no longer listed, open the first row or do nothing: the comment is
+     about the dialog, so any record is a fair place to show it.
+   - It may be `async` (load the record first). Go to waits about 4 seconds for the dialog to appear.
+   - Pass `enabled = false` as the third argument when the page cannot open the dialog right now
+     (no rows loaded, a permission missing).
+   - One opener per key per page; a dialog several pages render registers in each of them.
+
+3. **Check it**: make a comment inside the dialog, close the dialog, open the comments panel and
+   click **Go to** on the card ("In <dialog>"). The dialog opens, switches to the comment's tab and
+   opens the thread. Then make a comment on the page, open the dialog, and press Next in the
+   dialog's thread: the dialog closes and the page comment opens.
+
+## Don'ts
+
+- Don't key a dialog by its title or record number: titles change with the record and status.
+- Don't register an opener in a shared layout for a dialog that one page owns.
+- Don't put `data-wv-dialog` on a non-dialog container to make comments "follow" a panel: it only
+  means something inside `role="dialog"`.

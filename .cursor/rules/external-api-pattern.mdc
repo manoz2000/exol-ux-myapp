@@ -1,0 +1,40 @@
+---
+description: Opting a DataSource or action into the external REST API (api blocks, OpenAPI spec, API gateways)
+globs: src/**/*.ts
+alwaysApply: false
+---
+
+# External API pattern
+
+Expose a DataSource or a server action on `/api/ext` with an `api` block; the OpenAPI spec
+(`/api/ext/openapi`, `?version=3.0` for API gateways such as Apigee) is generated from the declarations. Off unless
+`features.externalApi.enabled`. Full rules: `docs/consumer-setup/external-api.md` (in core).
+
+```ts
+// DataSource
+api: {
+  resource: 'orders',                          // kebab-case URL segment; 'actions' is reserved
+  description: 'Customer orders, one row per order.',
+  operations: ['list', 'get', 'create', 'update', 'delete'],
+  excludeAttributes: ['internalNotes'],
+},
+
+// defineAction — input z.strictObject, output an object schema
+api: { description: 'Recalculate an order total.', readOnly: false },
+```
+
+- It only narrows: `access`, attribute `requires`, `preQuery`, app scoping, hooks, locking, audit
+  and rate limits all apply to the caller's session.
+- Boot refuses an unsafe exposure (see the consumer guide, item 3); fix the definition rather than
+  loosening the check. A table with no `APP_ID` attribute needs an explicit `crossApp: true`.
+- Restart the dev server after adding or changing an `api` block.
+- Callers are OAuth machine clients ("server applications", `oauth.machineClients.enabled`): each
+  runs as its own machine user, so grant that user roles for what it should reach. A machine never
+  satisfies `AUTHENTICATED` and never holds a privileged permission — give an operation an API
+  client must call a permission. Consumer guide, section 8.
+- Per-caller row restrictions (a partner, a tenant): `ServerConfig.externalApi.resolveCallerContext`
+  puts the app's context on the session; read it with `getCallerContext(session)` (from
+  `@wayvo-ai/core/server`) in `preQuery`, `beforeInsert` / `beforeUpdate` / `beforeDelete` (judge by
+  `previousRows`) and actions. The context restricts nothing by itself.
+- Mount the route once: `src/app/api/ext/[...path]/route.ts` re-exporting `externalApiRoute` from
+  `@wayvo-ai/core/server/routes` (`GET`, `POST`, `PATCH`, `DELETE`, `runtime = 'nodejs'`).

@@ -1,0 +1,18 @@
+---
+description: Use logger for all server-side logging. Never use console in server code. Apply when writing API routes, server actions, DataSources, or other server modules.
+alwaysApply: true
+---
+
+# Server Logging
+
+Do not use `console.log`, `console.info`, `console.warn`, or `console.error` in **server** code. Use `logger`.
+
+```typescript
+import logger from '@wayvo-ai/core/server/logger';
+
+logger.info('Saved entity', { id });
+logger.warn('Retrying request', { attempt });
+logger.error('Query failed', { error });
+```
+
+Client components may use `console.info` / `console.warn` / `console.error` (not `console.log`).

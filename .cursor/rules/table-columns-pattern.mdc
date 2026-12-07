@@ -1,0 +1,274 @@
+---
+description: Pattern for creating table column definitions with useRowValue
+globs: src/**/use-table-columns.tsx, src/**/useTableColumns.tsx
+alwaysApply: false
+---
+
+# Table Columns Pattern
+
+## Import table types from core, not from `@tanstack/react-table`
+
+`@wayvo-ai/core` is on TanStack Table v9, whose raw types take a features generic
+(`Table<TFeatures, TData>`). Core re-exports v8-shaped aliases pinned to its feature set —
+`AccessorKeyColumnDef<T>`, `CellContext<T, V>`, `HeaderContext<T, V>`, `Table<T>`, `Row<T>`,
+`ColumnDef<T>`, `VisibilityState` — from `@wayvo-ai/core/ui/components` (and `/data-ui`). Always import
+them from there. Two v9 rules follow from this:
+
+- **`any` is not a wildcard row type.** `Table<Users>` is not assignable to `Table<any>` (the
+  types are invariant in the row type). Type cell/header components with the real row type
+  (`CellContext<Users, unknown>`) or a `<T extends object>` generic, and declare actions as
+  `TableAction<Users>[]`, not `TableAction[]`.
+- **`table.getState()` no longer exists.** Read `table.store.state.pagination` /
+  `.columnVisibility` / etc. instead.
+
+## `row.original` holds only the row `id`
+
+`useTable` hands TanStack a minimal array of ids (`rowIds.map((id) => ({ id }))`); the data lives in
+the valtio store. Read it with `useRowValue` in a wrapper component, or use `TableCell`.
+
+```typescript
+// WRONG: row.original is { id }
+cell: ({ row }) => <span>{row.original.name}</span>, // undefined
+
+// RIGHT: a wrapper component reads the store
+import { useRowValue } from '@wayvo-ai/core/hooks';
+
+function NameCell({ store, rowId }: { store: Store<DataType>; rowId: string }) {
+  const name = useRowValue(store, rowId, 'name');
+  if (name == null) return <span className="text-muted-foreground text-xs">-</span>;
+  return <span>{name}</span>;
+}
+cell: ({ row }) => <NameCell store={store} rowId={row.id} />,
+
+// SIMPLEST for text/number/date: TableCell reads the store itself
+import { DataTableCell as TableCell } from '@wayvo-ai/core/ui/components';
+cell: (props) => <TableCell type="Text" attributeCode="name" {...props} />,
+```
+
+## Complete Table Columns Hook Example
+
+```typescript
+'use client';
+
+import { Badge } from '@/components/ui/badge';
+import { HeaderCell, DataTableCell as TableCell } from '@wayvo-ai/core/ui/components';
+import { useRowValue } from '@wayvo-ai/core/hooks';
+import type { DataType } from '@/lib/common/ds/types/module/DataType';
+import type { Store } from '@wayvo-ai/core/common';
+import type { AccessorKeyColumnDef } from '@wayvo-ai/core/ui/components';
+import { useMemo } from 'react';
+
+// Custom cell component for complex rendering
+function StatusCell({ store, rowId }: { store: Store<DataType>; rowId: string }) {
+  const status = useRowValue(store, rowId, 'status');
+  if (status == null) return <span className="text-muted-foreground text-xs">-</span>;
+  return <Badge variant={status === 'active' ? 'default' : 'secondary'}>{status}</Badge>;
+}
+
+export default function useTableColumns(store: Store<DataType>): AccessorKeyColumnDef<DataType>[] {
+  return useMemo(() => {
+    return [
+      // Simple text cell using TableCell component
+      {
+        accessorKey: 'name',
+        meta: { label: 'Name' },
+        size: 200,
+        header: (props) => <HeaderCell {...props} type="Text" store={store} accessorKey="name" title="Name" />,
+        cell: (props) => <TableCell type="Text" attributeCode="name" {...props} />,
+      },
+      // Custom cell with useRowValue
+      {
+        accessorKey: 'status',
+        meta: { label: 'Status' },
+        size: 100,
+        header: (props) => <HeaderCell {...props} type="Text" store={store} accessorKey="status" title="Status" />,
+        cell: ({ row }) => <StatusCell store={store} rowId={row.id} />,
+      },
+      // Date cell
+      {
+        accessorKey: 'createdAt',
+        meta: { label: 'Created' },
+        size: 150,
+        header: (props) => <HeaderCell {...props} type="Date" store={store} accessorKey="createdAt" title="Created" />,
+        cell: (props) => <TableCell type="Date" attributeCode="createdAt" {...props} />,
+      },
+    ];
+  }, [store]);
+}
+```
+
+## A custom `cell` must carry the standard 8px left inset
+
+`DataTableCell` and every styled cell render their content inside core's `Cell`, whose `px-2` is
+where a cell's 8px left inset comes
+from, along with `flex h-full items-center` and the overflow rule. A renderer that returns a bare
+`<span>`/`<a>` sits flush against the column edge, out of line with its neighbours. Wrap a custom
+renderer's content in `Cell` and keep the truncation class on the child:
+
+```tsx
+import { Cell } from '@wayvo-ai/core/ui/components';
+
+function OptionKeyCell({ store, rowId }: { store: Store<ProfileOptions>; rowId: string }) {
+  const optionKey = useRowValue(store, rowId, 'optionKey');
+  if (optionKey == null) return null;
+  return (
+    <Cell attributeCode="optionKey" store={store} rowId={rowId} className="min-w-0">
+      <Link href={hrefFor(optionKey)} className="min-w-0 flex-1 truncate font-mono text-sm">
+        {optionKey}
+      </Link>
+    </Cell>
+  );
+}
+```
+
+Where wrapping is impossible, put `pl-2` on the outermost element; `Cell` is preferred because it
+also carries the dirty-field and cell-error indicators.
+
+## Formatting and widths
+
+- **Dates.** `<TableCell type="Date" …>` prints `MM/dd/yyyy` and no time. Pass `dateFormat` (a
+  date-fns pattern) for anything else: `dateFormat="MMM d, yyyy"`, or `"MMM d, h:mm a"` for a date
+  and time. An instant is shown in the session's time zone; a calendar day (an attribute with
+  `excludeTime: true`) is never shifted.
+- **Numbers.** `<TableCell type="Number" …>` prints the value as it is: `6624`, no thousands
+  separator, which is right for an id or a year. For a quantity pass `fractionDigits`
+  (`fractionDigits={0}` gives `6,624`, `2` gives `6,624.00`) or `currency` (US dollars, two
+  decimals).
+- **Widths.** A column without `size` is 200px wide. Give every column a `size` and add them up
+  against the space the table has at 1440px (the viewport minus the sidebar): eight unsized
+  columns overflow it, and the last ones are reached only by scrolling sideways.
+
+## Key Points
+
+- `row.id` is the row identifier; `useRowValue(store, rowId, attributeCode)` reads its data, inside a
+  wrapper component for any custom renderer.
+- `TableCell` reads the store itself: use it for simple cells.
+- `HeaderCell` works with `accessorKey` for sorting and filtering.
+- Wrap the column definitions in `useMemo` with `store` as a dependency.
+
+## Styled Cell Components (Recommended)
+
+Pre-built cells from `@wayvo-ai/core/ui/components`:
+
+```typescript
+import {
+  EntityNameCell,    // Name with icon + click
+  StatusBadgeCell,   // Status with auto-colors
+  CodeCell,          // Monospace (IDs, codes)
+  BadgeOutlineCell,  // Short values (currency)
+  NumericWithUnitsCell, // Number + unit
+  PercentageCell,    // Percentage values
+  CompoundCell,      // Primary + secondary text
+} from '@wayvo-ai/core/ui/components';
+
+// Usage
+cell: (props) => <EntityNameCell attributeCode="name" preset="customer" useTableOnEdit {...props} />
+cell: (props) => <StatusBadgeCell attributeCode="status" {...props} />
+cell: (props) => <CodeCell attributeCode="taxId" {...props} />
+```
+
+**Entity presets**: `customer`, `user`, `project`, `vendor`, `document`, `task`
+
+## JSON / complex data cells
+
+Show a short preview and open the full value in `JsonPreview` inside a `Popup`:
+
+```typescript
+import { JsonPreview, Popup, useTheme } from '@wayvo-ai/core/ui/components';
+
+function JsonDialogCell({ store, rowId, field, title }: { store: Store<DataType>; rowId: string; field: string; title: string }) {
+  const value = useRowValue(store, rowId, field) as Record<string, unknown> | null;
+  const [isOpen, setIsOpen] = useState(false);
+  const { theme } = useTheme(); // 'light' | 'dark'
+  if (!value || Object.keys(value).length === 0) return <span className="text-muted-foreground text-xs">-</span>;
+  const preview = JSON.stringify(value).slice(0, 80);
+  return (
+    <>
+      <div className="flex items-center gap-1">
+        <Button variant="ghost" size="icon" className="shrink-0 p-0" onClick={(e) => { e.stopPropagation(); setIsOpen(true); }}>
+          <InfoIcon className="size-4" />
+        </Button>
+        <span className="truncate font-mono text-xs">{preview}{preview.length >= 80 ? '...' : ''}</span>
+      </div>
+      {isOpen && (
+        <Popup title={title} onClose={() => setIsOpen(false)} width={800} height={600} fitContent>
+          <JsonPreview value={value} theme={theme === 'dark' ? 'dark' : 'light'} />
+        </Popup>
+      )}
+    </>
+  );
+}
+
+cell: ({ row }) => <JsonDialogCell store={store} rowId={row.id} field="output" title="Step Output" />,
+```
+
+## Hooks for cell components
+
+```typescript
+import {
+  useRowValue,            // one field value
+  useRowAtId,             // the whole row
+  useIsRowSelected,       // is the row selected
+  useIsRowAttributeDirty, // was the field modified
+} from '@wayvo-ai/core/hooks';
+```
+
+## Audit (WHO) columns
+
+A list page over a DataSource with `createdAt` / `createdBy` / `updatedAt` / `updatedBy` offers all
+four in its smart search and its table, so "created this week" or "changed by jane" works (natural
+language search can only filter on the page's smart search columns). Use the shared hooks rather
+than hand-writing them; pass only the keys the DataSource has and the page does not already declare:
+
+```typescript
+import { useWhoSearchColumns, useWhoTableColumns } from '@wayvo-ai/core/ui/components';
+
+const who = useWhoSearchColumns<Entity>();               // smart search hook: spread ...who last
+const whoCols = useWhoTableColumns(store, ['createdAt']); // table hook: before the actions column
+```
+
+In the table they start hidden: leave them out of the page's `defaultVisibleColumnOrder` (add one
+listing the visible columns if the page has none) and users turn them on from the column picker.
+
+## Row actions
+
+For Edit/Delete in the actions column, use `createActionsColumn` from `@wayvo-ai/core/ui/components`
+with `confirmWithUser`, then **`await store.deleteRow(rowId)`** and **`await store.save()`** (store
+pattern).
+
+## What a column exports (`meta.export`)
+
+CSV and Excel export one column per visible table column: its `accessorKey`, raw from the DataSource, under
+`meta.label`. A cell that draws several values, or draws one value from another (a progress bar keyed on
+`receiptPct` that shows received / expected), exports only that key. Set `meta.export` to change it:
+
+```typescript
+meta: {
+  label: 'Receipt',
+  export: [
+    { code: 'receivedQty', label: 'Received qty' },
+    { code: 'expectedQty', label: 'Expected qty' },
+  ],
+},
+```
+
+- A list exports those attributes in the column's place, in order. `false` leaves the column out.
+- Every code must be an attribute of the store's DataSource: the server builds its SELECT from them. A code that
+  isn't one, or whose attribute sets `export: false`, is skipped. An attribute is exported once, where it first
+  appears.
+- Values are exported as stored, never as the cell renders them. To export a display label, add an attribute that
+  holds it.
+- Hidden columns export nothing, `meta.export` included.
+
+## Sizing a DataTable outside a page
+
+`DataTable` measures itself through an absolutely positioned auto-sizer, so its nearest sized
+ancestor must have a **definite** height. `h-auto` plus `min-h-*` is not one: Chrome does not treat
+a min-height-only flex container as definite, the `h-full` chain below collapses, and the table
+paints as an empty box while the wrapper still shows its min-height. Give the wrapper an explicit
+pixel height (`style={{ height: Math.min(410, rows * 36 + 42) }}`, floored at 200) or make it a
+`flex-1 min-h-0` child of a container that has one (as the chat table tool, the metric
+`TableRenderer` and dashboard cards do). jsdom cannot see this; a browser test or Playwright visual
+check can.
+
+Full reference: `wayvo-ui-patterns` skill → `table-columns-reference.md` (styled cells, custom cell patterns).

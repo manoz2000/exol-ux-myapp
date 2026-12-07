@@ -1,0 +1,208 @@
+---
+description: Command Center in an app — what must be running, seeding a domain by migration, embeddings (cc:embed), the page assistant (useCommandCenterPage, pageAssistant), the AI Models page, and diagnosing a failed model call
+globs: migrations/*cc*.sql, src/app/**/command-center/**
+alwaysApply: false
+---
+
+# Command Center in an App
+
+Command Center is domain-scoped AI chat over the app's data; the page assistant is the same chat
+docked beside a page. Both are on with `features.commandCenter.enabled`. This rule covers what an
+app adds: a domain, its embeddings, and the pages that offer the assistant.
+
+## What must be running
+
+| Feature | A model provider | The embeddings service (wayvo-rs) |
+|---|---|---|
+| Plain-English search on a list | yes (the `fast` role) | no |
+| A Command Center or page-assistant message | yes | yes, when the agent has the memory capability: the turn embeds the question to recall memories and fails without the service |
+| Rules and examples reaching the model | | yes: they are found by similarity to the question. Without the service the turn runs with none, silently |
+| The page assistant's filter action | yes (`fast`; it is the plain-English search) | as any message |
+
+- **wayvo-rs** is reached at `WAYVO_RS_URL` with the bearer token `WAYVO_RS_TOKEN`. Keep the token
+  fixed in `.env`: a dev script that makes one up at every start leaves a script in another
+  terminal (`cc:embed` below) unable to call it.
+- **A model provider** is either the code configuration (`configureModelRegistry` on
+  `ServerConfig`, keys from the environment) or the managed one: Administration → Integrations →
+  AI Models (`managedAiModels: true`), where an administrator adds a connection, the models, and
+  an assignment for each role (`chat-default`, `fast`, `smart`, `extract`). **The managed
+  configuration serves nothing until "Use managed configuration" is pressed**; connections, models
+  and assignments alone leave the app on the code configuration. After that there is no fallback
+  to the code configuration either.
+- A provider key is read on the first AI request, not at boot: a missing or unfunded key passes
+  boot and fails the first call. Never type, print or ask for a key; the developer puts it in
+  `.env` or on the AI Models page.
+- Make no real model calls without an explicit go (`working-practices.mdc` §12).
+
+## Who can use it
+
+A user needs all of: `core.ccDomains.use` (and `core.chatRecords.use`), which core grants to the
+core roles `admin`, `command-center-admin` and `command-center-user`; and a role listed in the
+domain's `allowed_roles`. An app migration cannot grant a `core.*` key to a core role such as
+`app_admin` (the row is inert, `permissions-pattern.mdc`): give the user `command-center-user`.
+
+## A domain is rows
+
+A domain lives in `cc_domains`, its data model in `cc_domain_schemas` (tables, views and
+relationships as JSON), its vocabulary in `cc_business_rules` and its worked questions in
+`cc_example_queries`. An administrator edits all of them under Command Center → Settings. An app
+that ships a domain seeds those rows in a migration; the columns are in core's
+`node_modules/@wayvo-ai/core/migrations/` (search for the table name).
+
+```sql
+-- requires-feature: commandCenter
+-- Seeds the "orders" domain. Re-runnable; an administrator's later edits are kept.
+
+INSERT INTO cc_domains (domain_id, name, slug, allowed_roles, page_routes, base_prompt, tool_ids,
+                        is_active, sort_order, created_at, created_by, updated_at, updated_by)
+VALUES ('0199a5a0-0000-7000-8000-00000000d001', 'Orders', 'orders',
+        ARRAY['admin', 'command-center-user']::text[], ARRAY['/orders/**']::text[],
+        $prompt$You answer questions about customer orders. …$prompt$, '{}',
+        true, 1, now(), 'system', now(), 'system')
+ON CONFLICT (domain_id) DO UPDATE SET
+  name = EXCLUDED.name, allowed_roles = EXCLUDED.allowed_roles, page_routes = EXCLUDED.page_routes,
+  base_prompt = EXCLUDED.base_prompt, updated_at = now()
+WHERE cc_domains.updated_by = 'system'
+  AND (cc_domains.name, cc_domains.allowed_roles, cc_domains.page_routes, cc_domains.base_prompt)
+      IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.allowed_roles, EXCLUDED.page_routes, EXCLUDED.base_prompt);
+-- cc_domain_schemas, cc_business_rules, cc_example_queries the same way, each with a fixed id.
+```
+
+- **`-- requires-feature: commandCenter` in the leading comment block.** The `cc_*` tables exist
+  only where the feature is on; the file runs when it first is. A gated file is also exempt from
+  the out-of-order check.
+- **Fixed ids and a guarded upsert.** `WHERE <table>.updated_by = 'system' AND (…) IS DISTINCT FROM
+  (…)` updates only a row no administrator has edited (Settings stamps the user) and changes
+  nothing on a re-run. To change a seed, write a new migration with the same ids, never edit the
+  applied one. When a rule's or example's text changes, also set `embedding = NULL`.
+- **`allowed_roles` empty means nobody**, not everybody.
+- **`tool_ids` `'{}'` means every tool.** A non-empty list is an allowlist: name `runMetric` to
+  offer metrics, `pageActions` (or `pageActions:read` / `:navigate` / `:write`) for page actions.
+- **`page_routes`** maps pages to the domain for the page assistant: `/orders` that page,
+  `/orders/*` one level below, `/orders/**` everything below. The most specific match wins.
+- **Table names in a schema are bare.** A bare name means a table in the app's own schema (the
+  connection's `current_schema()`). Core accepts the model's SQL only when every table it reads is
+  in the domain's schemas, rewrites each reference to `<schema>.<table>` and runs it with
+  `search_path = pg_catalog`. So a seed names no schema and works under any schema name. Tables on
+  a secondary database are schema-qualified (`secondary-databases.mdc`).
+- **Rules and examples are retrieved only when `status = 'approved'`, `is_active` and `embedding`
+  is not NULL.** The first two are the column defaults; the embedding is the next section.
+- Describe columns for the model: what the value means, units, the allowed values of a status,
+  synonyms users say. In the base prompt say that "today" is the user's day and ask for date
+  literals rather than `CURRENT_DATE` (the database's day).
+- **Say the queries are read-only, not the agent.** The page assistant reads the agent prompt and
+  the domain's base prompt, and an explicit instruction there wins: a prompt that says "you are
+  read-only", "you cannot create or change records" or "write actions are not available" makes the
+  assistant refuse the page's actions (fill a form, set a filter, press a button). Core only tells
+  the model that its database query tools being read-only does not by itself rule page actions
+  out; it does not override the app's own words. Write instead that its queries only read, that it
+  never saves anything itself, and that when the page offers an action for the request it runs it
+  and the user reviews and saves. Forbid page actions in a prompt only when that is what you mean.
+
+## Embeddings after a seed: `cc:embed`
+
+A migration cannot reach the embeddings service, so seeded rules and examples have a NULL
+embedding and are never retrieved until one is written. After any migration that seeds or changes
+them:
+
+```bash
+pnpm wayvo cc:embed                  # embed every rule and example that has no embedding
+pnpm wayvo cc:embed --domain orders  # one domain
+pnpm wayvo cc:embed --check          # only count them; exit 1 when any is missing (no wayvo-rs needed)
+pnpm wayvo cc:embed --all            # embed every row again
+```
+
+It embeds exactly what the Settings pages embed on save (a rule: term, definition and synonyms;
+an example: its question), writes only the `embedding` column (so the guarded upsert above keeps
+working) and is safe to run again. It needs the database (`DATABASE_URL`), `WAYVO_RS_URL` (or
+`WAYVO_RS_EMBEDDED=1` with `WAYVO_RS_PORT`) and a fixed `WAYVO_RS_TOKEN`, and says which is
+missing. A normal run exits 0; only `--check` exits 1, when rows lack an embedding. A row that was edited, or given a new embedding by a save in Settings, a regenerate or
+another run of this command, while
+the command ran is left alone and reported as "skipped (changed while this
+ran: run it again)". An app whose `wayvo` script builds
+`DATABASE_URL` only for some commands must include this one. Run it in every environment the
+migration ran in: put `--check` in the deploy checklist.
+
+## The page assistant
+
+- **A page offers the assistant only when it enables it:** `useCommandCenterPage(…)`,
+  `usePageAction(…)` or `useStoreFormAction(…)` from `@wayvo-ai/core/hooks`. The launcher then
+  shows for a user with `core.ccDomains.use`, never on Command Center's own pages.
+  `PageLayoutTemplate`'s `pageAssistant` prop does **not** enable it: it only shapes the three
+  actions every table page offers once enabled.
+
+```tsx
+import { useCommandCenterPage } from '@wayvo-ai/core/hooks';
+
+// In the page-content component, BEFORE any early return (it is a hook), with this render's values.
+useCommandCenterPage({
+  domain: 'orders',                                   // beats the page_routes mapping
+  summary: 'The list of customer orders, with the filters applied.',
+  facts: { shown: rows.length, pastDue: pastDueCount }, // leave an unknown fact out; do not send 0
+  suggestions: ['Which orders are past due?', { label: 'By status', text: 'How many orders are in each status?' }],
+});
+```
+
+- Everything is optional (`useCommandCenterPage({})` enables the page). Without `domain`, the
+  domain comes from `page_routes`; with no match the user picks one.
+- **Limits:** the title 200 characters, the summary 2,000, 40 facts, a fact's name 60 and its
+  value 500, 12 actions, an action's description 300. What is over is cut before it is sent, with
+  no error; in development the browser console says what was cut (`[page assistant] …`). Keep
+  names short and put detail in the value.
+- **Built-in actions on a `PageLayoutTemplate` page:** open Add new pre-filled, fill the open
+  record (unsaved), and filter the list from the user's words. Each follows the page's
+  permissions and none saves. Tune them with
+  `pageAssistant={{ newRecord: { fields, hint }, edit: false | { fields, hint, findBy }, filter: false }}`
+  (type `PageLayoutAssistantOptions<Row>`, from `@wayvo-ai/core/ui/components`).
+- **Your own actions:** one `usePageAction({ name, kind: 'read' | 'navigate' | 'write', description,
+  input, run })` per thing the assistant may do; `useStoreFormAction` lets it fill a form of the
+  page's own. They run in the user's browser, so the server still checks every request.
+- `usePageAssistant()` opens or closes the panel from a button of the page's own; it does not
+  enable the assistant. `data-cc-ignore` keeps a subtree out of what the model sees.
+- The summary, facts and suggestions are posted with every question. If a firewall in front of the
+  app inspects request bodies, keep SQL-looking phrases out of them.
+
+## When a model call fails
+
+The user sees a general message ("Plain-English search is not available right now", "An error
+occurred"). The reason is in two places:
+
+- **The server log**, one line per failed call, in every environment:
+  `[AI] model call failed (source …, provider …, model …): the provider answered HTTP <status>
+  (code <code>). wv_ai_invocations.error has the stored error; Test on the AI Models page repeats
+  the call.` The code is left out when the provider's answer has none; a call that never got an
+  answer reads "the call failed before the provider answered (<Error>, <ECODE>)". An error the provider reports after its answer
+  started streaming reads "the provider reported an error after the stream opened (HTTP <status>,
+  code <code>)". A call ended by its own abort signal is recorded as cancelled, not as a failure. The provider's
+  own text (redacted and capped) is added only in development on the code configuration. Under
+  the managed configuration the line has the status and code only.
+- **The message on screen, in development only**, ends with "Development only: … See the server
+  log; wv_ai_invocations.error has the stored error; Test on the AI Models page repeats the call."
+  It carries the same status and code (and the provider's text under the same condition).
+- **The database**, every call, including one refused at the start of a stream or failing midway:
+
+  ```sql
+  SELECT created_at, source, model_id, error FROM wv_ai_invocations ORDER BY created_at DESC LIMIT 5;
+  ```
+
+  `source` is `chat` for each model step of a Command Center or page-assistant turn (plus `title`
+  and `memory_extraction` for the same turn) and `smart_search_nl_parse` for plain-English search
+  and the assistant's filter action. Command Center → Invocations shows the same rows. On the code
+  configuration `error` is the error's message, redacted (secret values and key-like strings become
+  `[redacted]`) and capped at 2,000 characters. Under the managed configuration it holds only the
+  status and the provider's code, or the error's class when the provider never answered (for
+  example `the provider answered HTTP 401 (code invalid_api_key)`): use Test on the AI Models page
+  for the provider's own words.
+
+Read the reason before changing code: an unfunded or wrong key (HTTP 401, 402), a model the key
+may not use, or the managed configuration not yet in force look the same to the user.
+`OPENROUTER_BASE_URL` points the OpenRouter code configuration at another OpenAI-compatible
+endpoint; it is a development aid.
+
+## Checklist
+
+- [ ] Migration gated `-- requires-feature: commandCenter`, fixed ids, guarded upserts, no schema names
+- [ ] `allowed_roles` lists the roles that should see the domain; the test user has `command-center-user`
+- [ ] `pnpm wayvo cc:embed --check` passes in the environment
+- [ ] One question asked in Command Center, one through the page assistant; `wv_ai_invocations` shows no error
+- [ ] Each page that should offer the assistant calls `useCommandCenterPage` before its early returns

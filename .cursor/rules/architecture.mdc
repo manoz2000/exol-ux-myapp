@@ -1,0 +1,129 @@
+---
+description: Architecture rationale and design decisions
+globs:
+alwaysApply: false
+---
+
+# Wayvo Architecture Rationale
+
+Why Wayvo's data layer is custom (DataSource + `useStore`, actions + `useQuery`) instead of Prisma and
+React Query, and what that buys and costs.
+
+## The DataSource pattern
+
+One DataSource definition is a **full-stack data abstraction**:
+
+- schema: attributes and types, in code;
+- access per operation with a code-defined permission (`fullAccess(P)`, `readOnlyAccess(P)`,
+  `accessSpec({ read, write, export })`), checked by `authorize` on every query and post; which roles
+  hold a permission is data administrators manage (`.cursor/rules/permissions-pattern.mdc`);
+- lifecycle hooks for validation, audit and side effects;
+- calculated fields as SQL expressions (`calculated: true`, SQL in `column`), computed in the database;
+- the client side: `useStore` gives loading, pagination, sorting, filtering, selection, dirty state,
+  validation and optimistic updates.
+
+### Why not Prisma (+ React Query + access middleware)?
+
+1. **Vertical integration.** That stack needs three or four abstractions for what one DataSource does.
+2. **Access control is first class**, declared per operation, not bolted on as middleware that loses
+   type safety.
+3. **Types are hand-written on purpose.** Many columns are JSONB with precise nested shapes;
+   generation would give `unknown` / `JsonValue`.
+4. **Audit and concurrency are built in:**
+   - WHO columns (`createdAt`, `createdBy`, `updatedAt`, `updatedBy`) are filled automatically;
+   - an attribute with `audit: true` has its old and new values recorded on update, typed (Number,
+     Date, String, CLOB);
+   - every query and post is logged to activity (`eventType` `Query` / `Post`, SQL, params, row
+     count, elapsed time, session);
+   - optimistic locking: an update whose `updatedAt` no longer matches the database fails with a
+     clear error instead of overwriting.
+
+React Query still fits external APIs and other non-DataSource fetching; it defines no schema, access
+control or server logic.
+
+### Raw SQL escape hatch
+
+`preQuery` can rewrite the query object (`match`, `params`, …) before SQL is built. To change the
+generated SQL itself, use `preQuery2`, which receives and returns `{ sql, params }`:
+
+```typescript
+preQuery2: ({ query, sql, params, session }) => {
+  params.push(query.match?.planId);
+  sql = sql.replace('WHERE', `WHERE plan_id = $${params.length} AND`);
+  return { sql, params };
+},
+```
+
+`fullSQL` is not an escape hatch: `QueryBuilder.applyQuery` refuses it ("fullSQL is not allowed in
+client queries"), also when a `preQuery` returns it. A query that is not a DataSource read belongs in
+a server action.
+
+### Migrations
+
+SQL files in `./migrations/`, run by `runMigrationsLocked` (at startup, and by `pnpm migrate` in an app or `pnpm migrate run` in core): one
+transaction under an advisory lock, checksums per file, timing logged. Rules: core's
+`docs/consumer-setup/migrations.md`.
+
+### Trade-offs we accept
+
+| Cost | Mitigation |
+|---|---|
+| Proprietary: nobody can search the web for "DataSource preQuery" | these rules, consistent patterns |
+| TypeScript interfaces and attributes can drift | review, naming conventions |
+| No community ecosystem | we own the stack and add what we need |
+
+It fits enterprise CRUD apps with administrator-managed access and heavy audit needs, built
+repeatedly by full-stack TypeScript teams. Prototypes, graph-shaped data or API-heavy apps may be
+better served by Prisma, GraphQL or React Query.
+
+## useStore + useQuery
+
+| System | Purpose | Server side |
+|---|---|---|
+| `useStore` (DataSource) | CRUD: forms, editable tables, bulk entry | `/api/ds`: permission checks, lifecycle hooks, field audit, optimistic locking, WHO columns |
+| `useQuery` / `useMutation` (actions) | Charts, dashboards, reports, complex SQL; commands | `/api/action`: `defineAction` handlers, typed end to end without codegen, activity logging, session + transaction |
+
+Both share the session, a database transaction per request and activity logging.
+
+What `useStore` gives that React Query + Prisma would leave to you: `createNew()`, `executeQuery()`,
+`setValue()` → `save()`, `deleteRow()`, optimistic updates, `isStoreDirty()` / `isRowDirty()`,
+`resetRow()` / `resetStore()`, `hasError()` / `getError()`, `createNewBulk()` / `insertBulk()`,
+`next()` / `goToPage()` / `hasMoreRows()`, `setSort()`, `setHeaderFilters()`, `selectRow()` /
+`selectAll()`.
+
+`useQuery` matches React Query's feature set: an LRU cache (100 entries), `staleTime`,
+`refetchOnWindowFocus`, `refetchInterval`, `retry` / `retryDelay` (a function for backoff), `enabled`,
+`useSuspenseQuery`, `prefetchQuery`, `invalidateQuery` / `invalidateQueries`.
+
+```typescript
+// CRUD form
+const store = useStore<Order>({ datasourceId: 'Orders', page: 'order', alias: 'edit' });
+const row = useCurrentRowSync(store);
+<TextInput label="Customer" value={row.customerName} onChange={(v) => store.setValue('customerName', v)} />
+<Button onClick={() => store.save()} disabled={!store.isStoreDirty()}>Save</Button>
+
+// Dashboard
+const result = useQueryWithOptions('getMonthlyRevenue', { staleTime: 60_000, refetchInterval: 30_000, retry: 2 }, year);
+if (result.status === 'loading') return <Spinner />;
+if (result.status === 'error') return <Error message={result.error} />;
+return <Chart data={result.data} />;
+```
+
+| Scenario | Use |
+|---|---|
+| Forms with validation, editable tables, bulk entry | `useStore` |
+| Charts, dashboards, complex reports | `useQuery` (action) |
+| Live metrics | `useQuery` with `refetchInterval` |
+| Prefetch on hover | `prefetchQuery` |
+
+## WAYVO Devtools
+
+A panel for inspecting stores, queries, mutations, network calls, errors and route changes. Core's
+`DefaultSecureLayout` mounts it; it is not exported from a public barrel, so an app with its own
+secure layout has no devtools.
+
+- **Enabled** in development always; in production for holders of `core.devtools.use` (granted to
+  `admin` and `app_admin`), which the layout checks with `enableDevtoolsFor(session.permissions)`.
+- **Toggle:** `⌘⇧D` / `Ctrl+Shift+D`. Tabs: Activity (default), Stores, Queries, Mutations, Network,
+  Errors, Config. The panel resizes (size kept in `localStorage`), maximizes, copies any value as
+  JSON and shows nested data as a tree.

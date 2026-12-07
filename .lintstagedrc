@@ -1,0 +1,12 @@
+{
+  "*.{js,jsx,ts,tsx,mjs,cjs}": [
+    "biome format --write --no-errors-on-unmatched",
+    "biome lint --no-errors-on-unmatched"
+  ],
+  "src/**/*.{ts,tsx}": [
+    "node -r ./scripts/require-typescript6.cjs ./node_modules/eslint/bin/eslint.js --max-warnings 0"
+  ],
+  "*.{json,jsonc}": [
+    "biome format --write --no-errors-on-unmatched"
+  ]
+}

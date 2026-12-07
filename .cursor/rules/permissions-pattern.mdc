@@ -1,0 +1,382 @@
+---
+description: Permissions — definePermissions trees, defaultRoles and grants:new, requires / access, authorize, usePermission
+globs: src/**/*.ts,src/**/*.tsx,migrations/**/*.sql
+alwaysApply: false
+---
+
+# Permissions Pattern
+
+Core 2.0 authorizes by **permission**, not by role. The code defines permissions and checks them;
+roles are data, granted permissions in `wv_role_permissions`. No role code appears in TypeScript.
+Specs (in core): `docs/superpowers/specs/2026-10-08-roles-and-permissions-design.md`, simplified by
+`2026-10-09-core-roles-grants-in-migrations-design.md` (which wins where they differ). Upgrading a 1.x app:
+`docs/consumer-setup/permissions-upgrade.md` (in core).
+
+## Define
+
+One file, `src/lib/common/permissions.ts`, browser-safe (it imports only `@wayvo-ai/core/common`):
+
+```ts
+import { CORE_PERMISSIONS, CORE_ROLES, definePermissions, defineRoles } from '@wayvo-ai/core/common';
+
+// This app's own roles (app roles). `grants:new` creates each one no migration creates yet.
+export const INBOUND_ROLES = defineRoles({
+  roles: {
+    inbound_manager: { name: 'Inbound manager', description: 'Manages inbound shipments.' },
+  },
+});
+
+export const INBOUND = definePermissions({
+  area: 'inbound',
+  title: 'Inbound',
+  categories: {
+    // A category is a header on the roles page (in this order). Its key is not part of any key.
+    receiving: {
+      title: 'Receiving',
+      resources: {
+        // Shorthand: action → description. Titles "View shipments", "Manage shipments";
+        // manage implies view.
+        shipments: {
+          title: 'Shipments',
+          actions: {
+            view: 'See inbound shipments, their lines and receipts.',
+            manage: 'Create, change and cancel inbound shipments.',
+          },
+          // The declared roles themselves, never codes: CORE_ROLES.admn does not compile.
+          defaultRoles: [INBOUND_ROLES.inbound_manager, CORE_ROLES.admin],
+        },
+        // Explicit form: every field; nothing is added.
+        receipts: {
+          title: 'Receipts',
+          permissions: {
+            export: {
+              title: 'Download receipts',
+              description: 'Export the receipts list as CSV or Excel.',
+              implies: ['shipments.view', CORE_PERMISSIONS.savedViews.share],
+              defaultRoles: [INBOUND_ROLES.inbound_manager],
+            },
+          },
+        },
+      },
+    },
+  },
+});
+
+INBOUND.shipments.manage; // Permission<'inbound.shipments.manage'>; INBOUND.shipments.approve does not compile
+INBOUND_ROLES.inbound_manager; // Role<'inbound_manager'>; INBOUND_ROLES.inbound_manger does not compile
+```
+
+`defaultRoles` lists declared roles: an app's own (`defineRoles`) and core's (`CORE_ROLES.admin`;
+a hyphenated code is `CORE_ROLES['command-center-admin']`). Go-to-definition on one opens its
+declaration. `definePermissions` also checks at run time (`isRole`): anything that is not a declared
+role (a string code from JS), two different roles with one code in a tree, or one role twice in a
+list throws, with a hint. There is no "every role" default: for every signed-in user, require
+`AUTHENTICATED` at the call site instead of a permission.
+
+`defaultRolesByAction` on the tree adds roles to every permission with that action, across the
+tree: `definePermissions({ area, title, defaultRolesByAction: { view: [CORE_ROLES.core_read_only] },
+categories })` gives the core role `core_read_only` (every core view) the app's views too, so one
+read-only role sees every page. Like `defaultRoles`, it is only an input to `grants:new`.
+
+List every tree on `ServerConfig`: `permissions: [INBOUND]` (one tree per area). Boot fails,
+listing every problem at once, on: an area reserved for core (`core`, `legacy`) or declared twice; a
+duplicate key; an area or resource name that is not camelCase (a lowercase letter, then letters and
+digits: `ccDomains`, not `cc-domains`; the key is exactly the tree path, `core.ccDomains.manage`) or
+an action that is not lowercase letters, digits and hyphens; an action outside `view create edit delete export import manage use run approve assign
+share delegate provision` (a tree may add its own with `customActions: [...]`); a resource in two
+categories; an `implies` reference the tree does not declare, a cycle, or a permission implying one
+held by a kind of principal it does not cover; an app permission implying a `privileged` `core.*`
+one. `definePermissions` itself throws on the problems it can see in the tree alone.
+
+The **`actions` shorthand** maps action → description. The title is `<Action> <resource title>`
+with the title's first letter lower-cased (kept for an acronym: "View API keys"). `manage`,
+`create`, `edit` and `delete` imply `view` when the resource has `view`, in either form. Anything
+else (`implies` of your own, `principals`, `assignable`, `privileged`, a different title) needs the
+explicit `permissions` form. An action in both forms is defined by its explicit entry, which gets
+the standard implication only if it sets no `implies` itself.
+
+| Field (explicit form) | Default | Meaning |
+|---|---|---|
+| key | the nesting | `<area>.<resource>.<action>`, stored in grants, the audit log and refusals. Settle it before it ships: renaming needs a migration that copies the grants |
+| `title`, `description` | required | Shown on the roles page; the title builds the refusal ("You do not have permission to download receipts.") |
+| `implies` | `[]` | `'resource.action'` in the same area, or another area's `Permission` object (expanded on the server) |
+| `principals` | `['human']` | `human`, `service`, `system`. A grant of a non-human permission to a role is inert |
+| `assignable` | `true` | `false`: only a migration may grant it; the roles page cannot |
+| `privileged` | `false` | Holding it makes an account an administrator for SCIM protection |
+| `defaultRoles` | the resource's | Declared roles (`[INBOUND_ROLES.inbound_manager, CORE_ROLES.admin]`), never codes. Input to `grants:new` only |
+
+`areaOf(tree)` (area, categories, resource titles), `permissionsOf(tree)` and
+`defaultRolesOf(tree)` read the metadata, which lives under a symbol so it never collides with a
+resource name.
+
+Group by capability, not by screen. Never one permission per call site "just in case"; never one
+shared by two call sites that should be decided separately. There are no wildcards and no "any
+of" checks: define the capability you need.
+
+**A resource with a page has `view`, `export` and `manage`.** The page and every read (the
+DataSource's `query`, read-only actions) need `view`; downloading needs `export`; changes need
+`manage`. `manage` implies `export` and `view`, and `export` implies `view` — write them in the
+explicit form, since the shorthand's `manage` implies only `view`. A role meant to look but not
+change then holds the `view` permissions, and exporting is a separate, deliberate grant. `manage`
+is the convention, not a requirement: a resource that separates the writes uses the standard
+`create`, `edit` and `delete` instead, with the same care. In the shorthand each of those implies
+`view` and nothing else; `export` (like `use`, `run`, `approve`, …) implies nothing in either
+form, so `export` → `view` is always written out with `implies`. In the UI a
+control the user may not use stays visible, disabled, with the missing permission as its tooltip:
+the `requires={P}` prop on `Button`, `DropdownMenuItem`, `Switch`, every field (`TextInput`, …) and
+a `TableAction` does all of it; elsewhere `useMissingPermission(P)` (`@wayvo-ai/core/hooks`;
+`missingPermissionReason(P)` without the hook; `useRequires(P | undefined)` for a control of your own),
+and `PageLayoutTemplate` needs nothing: it reads the permission its DataSource's `access` states
+for `insert`, `update`, `delete` and `export` and disables Add new, editing (the row opens
+read-only), Delete and export without it. `addButtonDisabledReason`, `editReadOnlyReason` and
+`exportDisabledReason` add any other reason, and win when given. The server refuses the same writes
+whatever the page shows.
+A whole section that means nothing to someone without the permission is hidden with
+`<Can do={P} fallback={…}>` (`@wayvo-ai/core/ui/components`); a single control is never hidden by permission.
+
+**A permission of an optional feature says so with `enabled`.** On a category, a resource or a
+permission, `enabled: ({ config }) => config.features?.shipping?.enabled === true` is read once at
+boot with the app's validated config; when it (or its resource's or category's) returns `false`, the
+permission is switched off in that deployment: nobody holds it (`authorize` refuses it, a stored
+grant is ignored until it is on again), and the roles page leaves it out, with the pages and data
+sources that need it. The callback may read only `config`: a permission tree is imported in the
+browser too, so it never imports server code. Core does this for its own optional features (Command
+Center, workflows, Flow, SCIM, MCP, OAuth, the SQL browser, metrics).
+
+## Require
+
+| Surface | Field | Accepts |
+|---|---|---|
+| Action | `defineAction({ requires })` | a permission or `AUTHENTICATED` |
+| DataSource | `access: { query, insert, update, delete, export, audit }` (`fullAccess(P)`, `readOnlyAccess(P)`, `accessSpec({ read, write, export?, audit? })` from `@wayvo-ai/core/ds`) | per operation: a permission or `AUTHENTICATED`; an operation left out is refused |
+| Sidebar page | `ServerPageItem.requires` | a permission, `AUTHENTICATED`, or `PUBLIC` for exempt routes |
+| Metric | `defineMetric({ requires })` | a permission or `AUTHENTICATED` |
+| MCP group | `defineMcpGroup({ requires? })` | a permission (on top of `core.mcp.use`); omit for any MCP user |
+| Command Center agent | `requires` | a permission or `AUTHENTICATED` |
+| Background job | `JobEntry.permissions`, then `currentJobSession()` (`@wayvo-ai/core/server`) for its DataSource writes | the permissions its `system` principal holds; each must declare `principals: ['system']` (plus `'human'` to stay grantable to roles) |
+| Trusted server code outside a job | `makeServiceSession({ id, label, permissions })` | exactly those permissions; each must declare `'service'` in `principals` |
+
+`AUTHENTICATED` is any signed-in, non-guest human. `PUBLIC` is only for pages that need no session.
+An OAuth machine client (an external API server application, running as its own machine user) is
+not a human: it never satisfies `AUTHENTICATED`, never matches an audience, and holds only the
+non-privileged permissions its machine user's roles grant — so an operation an API client must call
+needs a permission, not `AUTHENTICATED`.
+1.x's `roles`, `roleCode`, `DefaultFullAccess`, `DefaultReadOnlyAccess`, `isHidden`, `hasActionRole`,
+`useHasRole` and `enableDevtoolsForRoles` are gone; using them fails boot or does not compile.
+`BACKGROUND_JOB_SESSION` is gone: a job uses `currentJobSession()`, and `BACKGROUND_JOB_USER_NAME`
+(`@wayvo-ai/core/common`) names it in who-columns and logs.
+
+## Check in code
+
+```ts
+import { authorize, requireAuthorized } from '@wayvo-ai/core/server';
+
+if (authorize(session, INBOUND.shipments.manage)) { /* … */ }   // boolean
+requireAuthorized(session, INBOUND.shipments.manage);             // throws PermissionRequiredError
+```
+
+- `authorize` fails closed: an unknown key, a permission whose `principals` exclude the caller, a
+  session with no loaded access, or stale access (an administrator changed roles since it loaded)
+  all return `false`. Session resolution reloads stale access first, so this only bites a session
+  held across a change.
+- A refusal is HTTP 403 `{ status: 'ERROR', message, retryable: false, code: 'PERMISSION_REQUIRED',
+  permission: '<key>' }` on actions, DataSources, exports and routes. `isPermissionRequiredError`
+  (`@wayvo-ai/core/common`) recognises the thrown error. Never name the record or account in a
+  refusal message.
+- **Never read `session.user.roles` or query `wv_roles` / `wv_user_roles` / `wv_role_permissions`.**
+  Role data is internal to core; the role-data boundary check from `@wayvo-ai/core/overrides-check`
+  fails on it in an app's `src/`.
+- A resource administrators create at runtime (a domain, a knowledge base) is guarded by an
+  operation permission AND the resource's audience (a role list stored on the row), both required.
+  Viewing a role-typed knowledge base and deciding on a workflow approval step need only
+  `AUTHENTICATED` and the audience.
+  An app matches a session against a stored role list with core's audience helpers
+  (`@wayvo-ai/core/server`), never by reading role codes or the role tables:
+  `matchesAudience(session, roleCodes, { empty: 'everyone' | 'nobody' })` in code,
+  `audienceSqlParam(session)` as the `text[]` parameter of an `approver_roles` / `allowed_roles`
+  predicate. For workflow approvals use `getPendingApprovalsForUser(session)` and
+  `canUserDecide(client, request, session)`. An audience never grants anything alone: check the
+  operation's permission too.
+
+## In the browser
+
+```ts
+import { usePermission } from '@wayvo-ai/core/hooks';
+
+const canExport = usePermission(INBOUND.shipments.manage); // display only
+```
+
+`UserSession.permissions` carries the effective keys for display: disable a control with it (or use
+`requires={P}`), never hide a single one; the server enforces the same permission. A client that gets `code: 'PERMISSION_REQUIRED'` shows the message as
+is.
+
+## Roles and grants
+
+There are two kinds of role:
+
+- **Core roles** (`wv_roles.app_id = 'core'`: `admin`, `user_admin`, …) are effective in
+  every app on the database. Core's migrations create them and set their `core.*` grants, which are
+  the same in every app. No app, administrator or migration of an app creates, renames, end-dates or
+  deletes one, or changes its `core.*` grants: the roles page shows them read-only. A user with core
+  `admin` administers every app on the database. There is no super-user: `root` and `grants_all`
+  are gone (`root`'s holders became `admin`).
+- **App roles** (`app_id = '<this app>'`) are effective in this app only. The app's migrations or an
+  administrator create them (`core.roles.manage`) and grant them any permission, `core.*` included
+  (`core.rolePermissions.manage`).
+
+A row of `wv_role_permissions (app_id, role_code, permission_key)` counts only as one of three kinds:
+
+| `app_id` | Role | Key | Written by |
+|---|---|---|---|
+| `'core'` | core role | `core.*` | core's migrations |
+| `<app>` | core role | the app's own (non-`core.*`) keys | that app's migrations |
+| `<app>` | app role of that app | any key | that app's migrations and administrators |
+
+Any other row is inert (access ignores it, the roles page lists it as invalid, `pnpm wayvo
+authz-check` reports it), and so is a grant of a key the running build does not define or whose
+`principals` exclude `human`. The middle kind is how an app's own permissions reach core `admin`.
+
+**So an app migration cannot give a core role a core feature.** A row such as
+`('<app>', 'app_admin', 'core.ccDomains.use')` matches none of the three kinds: it is inert, and
+nothing fails (`grants:new` prints a note when a migration holds such a grant). Core's permissions reach a user through the core roles core grants them to. For
+Command Center and the page assistant: `core.ccDomains.use` and `core.chatRecords.use` are held by
+`admin`, `command-center-admin` and `command-center-user`; `core.aiChat.use` by `admin` only. Give
+the user one of those roles, or grant the key to one of the app's own
+roles (the third kind), by a hand-written migration or on the roles page.
+
+Who may change what (the mutation service enforces it on every path):
+
+- See the roles page and what each role grants: `core.roles.view` (read-only).
+- Create, rename, end-date or delete an app role: `core.roles.manage` (privileged). Re-opening an
+  ended one (its end cleared or moved to now or later) also needs `core.rolePermissions.manage`:
+  everyone still assigned gets its permissions back.
+- Grant or revoke on an app role: `core.rolePermissions.manage` (privileged; its holder may grant a
+  permission they do not hold themselves, so it is the administrator permission).
+- Assign an app role: `core.userRoles.assign` and every permission the role grants, or
+  `core.rolePermissions.manage`.
+- Assign a core role: `core.userRoles.assign` and every permission the role grants, with
+  `core.userRoles.assign` and the role's `core.*` keys held through core grants (an app role granting
+  them does not count: a core role is effective in every app). `core.rolePermissions.manage` is no
+  stand-in here, but an administrator holds every core role's keys through `admin`.
+- The roles page shows Assign to Users disabled with the reason where the user may not assign a role:
+  `RolesDS` computes `assignRefusal` per row with the same rule (`assignRefusals`).
+- A change that would leave the database without a recoverable administrator (an active, unlocked
+  user holding `core.rolePermissions.manage` through a core grant), now or at a date already set, is
+  refused.
+  Recovery: `pnpm wayvo grant-admin <user> [--unlock]`.
+
+## Grant (migrations)
+
+Default roles and grants are plain SQL in the app's own migrations, written for you: declare the
+app's roles (`defineRoles`) and `defaultRoles` in the tree, then run core's `wayvo` CLI:
+
+```bash
+pnpm wayvo grants:new            # dry run: the roles and grants no migration writes yet
+pnpm wayvo grants:new --write    # one new migration, named to sort after every existing one
+```
+
+`pnpm wayvo <command>` is right in every repo: it runs the `wayvo` script of `package.json` when
+there is one (core's own, or an app's wrapper that loads the app's environment before core's CLI),
+and otherwise the `wayvo` bin core ships, exactly as `pnpm exec wayvo <command>` does. Prefer it to
+`pnpm exec wayvo`, which skips an app's wrapper.
+
+The file is `migrations/<date>_permission_grants.sql`, dated in UTC. When that name is taken (a
+second run on one day) it is `<date>_permission_grants_2.sql`, then `_3`; when the date would sort
+before an existing migration, the version after the last file's. Never rename it. To see what a
+database holds (the command reads the migration files, never the database):
+
+```sql
+SELECT app_id, role_code, permission_key FROM wv_role_permissions ORDER BY permission_key, role_code;
+```
+
+`pnpm wayvo authz-check` (it reads the database) reports the rows that are inert.
+
+It loads the permissions module (`src/lib/common/permissions.ts`, or `--permissions <module>`;
+TypeScript through the app's `tsx` and `tsconfig.json`, so add `tsx` as a dev dependency if the app
+lacks it) for its exported trees and role sets, reads every role and grant in `migrations/*.sql`,
+and writes, first, one `INSERT INTO wv_roles … ON CONFLICT (role_code) DO NOTHING` per declared app
+role no migration creates yet (exported `defineRoles` sets, and any app role a `defaultRoles`
+names; under the app's id), then one
+`INSERT … SELECT … FROM wv_roles r WHERE r.role_code IN (…) … ON CONFLICT DO NOTHING` per
+permission under the app's literal id (`--app`, default `appId` in `config/default.yml`). A grant to
+a role a feature-gated migration creates goes into its own file with the same
+`-- requires-feature:` header (an ungated grant would run before the role exists and never be
+written). It refuses another app's role, and an app key under `'core'`. It needs no database. It
+writes only named-role grants (`r.role_code IN (…)`).
+
+It writes only a grant it can prove no migration wrote, so it never re-adds one an administrator
+removed. An existing statement counts only for the exact row it writes (same grant `app_id`, role
+and key, within its `r.app_id` / `r.role_code` filters), and only for a role created by an earlier
+migration gated on no feature the statement's file is not also gated on: a role created later, or
+by a gated migration, gets its own grant. Supported forms (comments are ignored): core's
+`SELECT …, r.role_code, '<key>', … FROM wv_roles r WHERE …`, `VALUES` rows, a literal `SELECT`, and
+`FROM (VALUES …) AS g(role_code[, permission_key]) JOIN wv_roles r ON r.role_code = g.role_code`
+(the codemod's), `FROM wv_roles r CROSS JOIN (VALUES …) AS p(permission_key)`, with conditions only from `r.end_date IS NULL OR r.end_date > clock_timestamp()`,
+`r.app_id IN / =`, `r.role_code IN / = / NOT IN / <>`. Any other `INSERT INTO wv_role_permissions`
+(another condition, a CTE, a `DO` block, a copy of another key's grants) makes it refuse: it lists
+each statement's `file:line`, exits 1 and writes nothing until the statement is rewritten in a
+supported form. A renamed key's grant-copying migration is supported: `INSERT … SELECT app_id,
+role_code, '<new>', … FROM wv_role_permissions WHERE permission_key = '<old>'` (optionally narrowed by
+`app_id` / `role_code`) or `UPDATE wv_role_permissions SET permission_key = '<new>' WHERE
+permission_key = '<old>'`. It counts as granting `<new>` to every role it could touch, so no grant of
+`<new>` is planned there, and a note says its `defaultRoles` are not checked.
+
+**`defaultRoles` is only an input to the generator.** The database decides who holds what: a
+migration runs once per database, so an administrator who later removes a grant keeps it removed,
+and `grants:new` only ever adds. Removing a default is a hand-written migration (or the roles page).
+A run that applied a file bumps the shared authorization version, so every app's cached access
+reloads on its next request.
+
+### Roles
+
+```ts
+export const INBOUND_ROLES = defineRoles({
+  roles: { inbound_manager: { name: 'Inbound manager', description: 'Manages inbound shipments.' } },
+});
+```
+
+writes (once, in the next `grants:new --write`, before the grants that name it):
+
+```sql
+INSERT INTO wv_roles (role_code, role_name, description, created_at, created_by, updated_at, updated_by, start_date, app_id)
+VALUES ('inbound_manager', 'Inbound manager', 'Manages inbound shipments.', now(), 'migration', now(), 'migration', now(), 'acme-portal')
+ON CONFLICT (role_code) DO NOTHING;
+```
+
+- A role code is lowercase letters, digits, `_` and `-`, at most 128 characters; a declaration is
+  always an app role of this app. `defineRoles` throws one error listing every bad code, duplicate or
+  missing name.
+- `CORE_ROLES` declares the core roles core's migrations create (`admin`, `user_admin`, `app_admin`,
+  `audit_viewer`, …): name them in `defaultRoles`, never in `defineRoles`. `grants:new` never writes
+  them.
+- Role codes are unique across every app on a database: a declared code that already exists there
+  as another app's role is skipped by `ON CONFLICT`, and the grants' `r.app_id IN ('<app>', 'core')`
+  filter keeps them off it. A declared role a migration creates for another app is refused; one an
+  older migration created without `app_id` (a core role) stays as it is, with a note.
+- Only adds: removing or renaming a declaration never deletes the role (a hand-written migration does).
+- An `INSERT INTO wv_roles` it cannot read (a computed code, a `DO` block) makes a run that would
+  create a role refuse: create that role in a hand-written migration instead (always with `app_id`:
+  the column defaults to `'core'`, which would make a core role).
+- Grant core roles only the app's own keys, under the app's id. A `core.*` grant on a core role under
+  an app id is inert.
+- Role codes appear in migrations only (`defaultRoles` names the declared roles), never in a check.
+
+## Tests
+
+A hand-built session (`{ user: { userName, roles } }`) has no loaded access: every permission check
+refuses it, and `roles` grants nothing. Mock `authorize` from `@wayvo-ai/core/server` to decide a
+check, with a factory that lists what the module under test imports
+(`vi.mock('@wayvo-ai/core/server', () => ({ authorize: vi.fn(() => true), … }))`): the barrel does
+not load under Vitest's node project, so `importOriginal` fails there (`testing-pattern.mdc`). Or
+test the requirement declared on the definition
+(`expect(myAction.requires).toBe(INBOUND.shipments.view)`).
+
+## Don't
+
+- Don't check a role, a role code constant or `user.roles` anywhere.
+- Don't make a check "any of P or Q": define the capability.
+- Don't rename a shipped key without a migration that copies its grants.
+- Don't grant a permission in TypeScript; grants are migrations (written by `grants:new` from
+  `defaultRoles`) or the roles page.
+- Don't create a role without `app_id`, or grant a core role a `core.*` key, in an app's migration.
+- Don't use `PUBLIC` on an action or a DataSource (refused at boot).

@@ -1,0 +1,403 @@
+---
+description: Standard pattern for creating new pages with PageShell and PageLayoutTemplate
+globs: src/app/**/page.tsx, src/app/**/page-content.tsx
+alwaysApply: false
+---
+
+# Page Pattern
+
+## 1. Page File Structure (`page.tsx`)
+
+`page.tsx` is a thin client wrapper: `PageShell` (which already includes `ErrorBoundary` and
+`Suspense`) around a `dynamic(..., { ssr: false })` import of `page-content.tsx`.
+
+### Importing `PageShell`
+
+Some apps wrap core's `PageShell` in a local component (e.g. to add an app-wide header control).
+**If `src/components/core/page/page-shell.tsx` exists in this repo, `page.tsx` imports `PageShell`
+from `@/components/core/page/page-shell`, not from `@wayvo-ai/core/ui/components`**: the wrapper
+forwards every prop and adds the app's behaviour, which importing core's directly silently drops.
+An app whose wrapper lives elsewhere names its path in `.cursor/rules/project.mdc` (that path
+wins); apps with a wrapper document it in `docs/PAGE_SHELL_APP_WRAPPER.md`. Everything else
+(`PageLayoutTemplate`, `TextInput`, `DataTableCell` as `TableCell`, …) comes from
+`@wayvo-ai/core/ui/components`, as does `PageShell` when neither applies.
+
+```typescript
+'use client';
+
+import { PageShell } from '@wayvo-ai/core/ui/components';
+import dynamic from 'next/dynamic';
+
+const PageContent = dynamic(() => import('./page-content'), { ssr: false });
+
+// Default export: required for Next.js pages and dynamic imports
+export default function PageName() {
+  return (
+    <PageShell title="Page Title" noPadding>
+      <PageContent />
+    </PageShell>
+  );
+}
+```
+
+**Phones.** `PageShell` shows a "use a tablet or desktop" notice instead of the page below
+1024 × 600 unless the page passes `mustBeTabletOrDesktop={false}`. Pass it on every page meant to
+work on a phone (`<PageShell title="Page Title" noPadding mustBeTabletOrDesktop={false}>`), and
+check such a page at 390 × 844 as well as 1440 × 900.
+
+### With Route Params
+
+For route params (e.g. `[id]`), unwrap the promise with React 19's `use()` (not `await`):
+
+```typescript
+'use client';
+
+import { use } from 'react';
+import { PageShell } from '@wayvo-ai/core/ui/components';
+import dynamic from 'next/dynamic';
+
+const PageContent = dynamic(() => import('./page-content'), { ssr: false });
+
+interface PageProps {
+  params: Promise<{ id: string }>;
+}
+
+export default function DetailPage({ params }: PageProps) {
+  const { id } = use(params);
+  return (
+    <PageShell title="Detail Page" noPadding>
+      <PageContent id={id} />
+    </PageShell>
+  );
+}
+```
+
+## 2. Page Content Structure (`page-content.tsx`)
+
+```typescript
+'use client';
+
+import { Icon } from 'lucide-react';
+import { PageLayoutTemplate } from '@wayvo-ai/core/ui/components';
+import { useStore } from '@wayvo-ai/core/client';
+import type { DataType } from '@/lib/common/ds/types/module/DataType';
+import useTableColumns from './hooks/use-table-columns';
+import useSmartSearchColumns from './hooks/use-smart-search-columns';
+import EditForm from './components/edit-form';
+
+export default function PageContent() {
+  const store = useStore<DataType>({
+    page: 'page-id',
+    datasourceId: 'DataSourceId',
+    alias: 'store-alias',
+    limit: 20,
+    includeCount: true,
+    autoQuery: true,
+  });
+
+  const tableColumns = useTableColumns(store);
+  const smartSearchColumns = useSmartSearchColumns();
+
+  return (
+    <PageLayoutTemplate
+      title="Page Title"
+      subTitle="Page description"
+      icon={<Icon className="size-12 text-muted-foreground" />}
+      store={store}
+      smartSearchColumns={smartSearchColumns}
+      tableColumns={tableColumns}
+      pageId="page-id"
+      itemId="item-id"
+      editForm={<EditForm store={store} />}
+      getDefaultRow={() => ({
+        // Default values for new items
+      })}
+      addNewButtonText="Add New Item"
+    />
+  );
+}
+```
+
+`getDefaultRow` returns `NewRow<DataType>`. Inline in the prop a literal such as `status: 'draft'`
+keeps its union type; in a function declared elsewhere TypeScript widens it to `string`, so give
+that function the return type (`(): Partial<DataType> => ({ status: 'draft' })`).
+
+### `PageLayoutTemplate` props worth knowing
+
+| Prop | Default | What it does |
+|---|---|---|
+| `hideFilters` | `false` | No filter row: a list with no smart search (`smartSearchColumns` is still required; pass `[]`) |
+| `searchOnBlur` | `true` | A filter change queries at once. `false`: chips stay pending until the user presses Search |
+| `enableNaturalLanguageSearch`, `nlPlaceholder` | the app's default | Plain-English search for this list (§6) |
+| `disableHeaderFilters` | the app's default | Turns the column-header filters off |
+| `stickyFilters` | none | Filter keys whose chips stay when the filters are cleared or replaced |
+| `rowClickToEdit` | `false` | A row click opens the edit form. There is no navigate-on-click: link out from a cell or the form |
+| `editFormLayout` | `'sheet'` | `'popup'` for a centred dialog (`popupWidth`, `popupHeight`) |
+| `hideAddButton` | `false` | No Add new, while `editForm` still opens existing rows |
+| `allowDelete` | off | Delete is offered in the edit form only when this is set |
+| `editReadOnlyReason` | none | `(rowId) => reason \| null`: a row with a reason opens read-only, the reason shown |
+| `hideSaveWhenReadOnly` | `false` | Leaves the Save buttons out while the form is read-only; Close (and Delete, when offered) remain. Off, Save stays, disabled, with the reason as its tooltip |
+| `addButtonDisabledReason`, `exportDisabledReason` | none | Disable Add new / Export with a reason of the page's own |
+| `showExportButton` | `false` | Shows Export (the DataSource's `export` access decides who may use it) |
+| `statsSection` | none | Content between the header and the filter row: KPI or stat cards |
+| `belowFiltersSection` | none | Content between the filter row and the table |
+| `toolbarContent`, `filterStartContent`, `filterEndContent`, `footerContent` | none | Extra controls beside Add new, around the filters, in the footer |
+| `header` | core's title row | `false` leaves the title row out (a child table inside a detail page); a node replaces it |
+| `embedded` | `false` | The template is a section inside a page, in a container with a definite height (usually with `header={false}`): it fits that container at every width, where on a phone it would otherwise scroll as a whole page and push its footer out |
+| `defaultVisibleColumnOrder` | every column | The columns shown, in order, until the user customizes. Column views are saved per user: clear the saved view to see a changed default |
+| `classNames`, `searchClassNames`, `tableClassNames`, `paginationClassNames`, `editClassNames` | none | Class names merged onto named parts (`classNames`: `root`, `header`, `title`, `toolbar`, `filters`, `actions`, `content`, `footer`) |
+| `pageAssistant` | all on | Shapes the page assistant's built-in actions for this list (`command-center-pattern.mdc`). It does not show the launcher. Its type is `PageLayoutAssistantOptions<Row>` |
+
+Without the DataSource's `insert` / `update` / `delete` / `export` permission the template
+disables Add new, opens rows read-only, and disables Delete and Export by itself, naming the
+permission; the `…Reason` props are for the page's own reasons.
+
+**A read-only list:** `hideAddButton`, no `allowDelete`, `editReadOnlyReason` returning a reason
+for every row, and `hideSaveWhenReadOnly`. The edit form is then a peek at the record with Close
+as its only button.
+
+**Peek, then edit, in one sheet.** `editReadOnlyReason` is called per row, so the page can hold an
+`editing` flag: return a reason while it is `false` and `null` once the user presses an Edit
+button the form's own content shows. Reset the flag when the form's content unmounts (it does when
+the sheet closes). A row not saved yet is never read-only, so Add new is always the form. For a
+user without the update permission return `null` and let core's reason, which names the
+permission, show.
+
+A long filter chip is cut short inside the search at phone width; no class names are needed for
+it. The prop types (`PageLayoutTemplateProps<T>`, `PageLayoutAssistantOptions<T>`,
+`PageLayoutTemplateClassNames`, `PageLayoutSearchClassNames`) are exported beside the component.
+
+The edit form's open state is the template's own: nothing outside can open it. A deep link to one
+record needs a detail route or a sheet of the page's own.
+
+## 3. Directory Structure
+
+```
+src/app/(secure)/module/page-name/
+├── page.tsx                          # Entry point with PageShell
+├── page-content.tsx                  # Main content with PageLayoutTemplate
+├── hooks/
+│   ├── use-store.ts                  # Store hook
+│   ├── use-table-columns.tsx         # Table column definitions
+│   └── use-smart-search-columns.ts   # Dynamic search column definitions
+└── components/
+    ├── edit-form.tsx                 # Edit/Add form
+    └── other-components.tsx          # Page-specific components
+```
+
+Use these file names. The columns file is `hooks/use-table-columns.tsx` (a hook, in `hooks/`), not
+`table-columns.tsx` or `columns.tsx`: `table-columns-pattern.mdc` applies by that name, and the
+next person looks for it there. An existing page under another name keeps it until it is reworked.
+
+## 4. Store Hook Pattern (`hooks/use-store.ts`)
+
+```typescript
+import { useStore } from '@wayvo-ai/core/client';
+import type { DataType } from '@/lib/common/ds/types/module/DataType';
+
+export function useDataTypeStore() {
+  return useStore<DataType>({
+    datasourceId: 'DataType',
+    page: 'data-type-page',
+    alias: 'data-type-list',
+    limit: 20,
+    includeCount: true,
+    autoQuery: true,
+  });
+}
+```
+
+## 5. Table Columns Hook (`hooks/use-table-columns.tsx`)
+
+Details: `.cursor/rules/table-columns-pattern.mdc`. `row.original` holds only the row `id`: read
+data with `useRowValue` or `TableCell`.
+
+```typescript
+import type { Store } from '@wayvo-ai/core/common';
+import type { DataType } from '@/lib/common/ds/types/module/DataType';
+import type { AccessorKeyColumnDef } from '@wayvo-ai/core/ui/components';
+import { HeaderCell, DataTableCell as TableCell } from '@wayvo-ai/core/ui/components';
+import { useMemo } from 'react';
+
+export default function useTableColumns(store: Store<DataType>): AccessorKeyColumnDef<DataType>[] {
+  return useMemo(() => [
+    {
+      accessorKey: 'fieldName',
+      meta: { label: 'Field Label' },
+      header: (props) => <HeaderCell {...props} type="Text" store={store} accessorKey="fieldName" title="Field Label" />,
+      // TableCell reads the value from the store itself
+      cell: (props) => <TableCell type="Text" attributeCode="fieldName" {...props} />,
+    },
+    // ... more columns
+  ], [store]);
+}
+```
+
+## 6. Smart Search Columns (`hooks/use-smart-search-columns.ts`)
+
+Smart search columns are a hook so they can vary (e.g. by the user's permissions):
+
+```typescript
+import type { Column } from '@wayvo-ai/core/data-ui';
+import type { Entity } from '@/lib/common/ds/types/Entity'; // the page's row type
+import { usePermission } from '@wayvo-ai/core/hooks';
+import { APP_PERMISSIONS } from '@/lib/common/permissions';
+
+export default function useSmartSearchColumns(): Column<Entity>[] {
+  // Display only: the server still decides with the DataSource's requirements.
+  const canManage = usePermission(APP_PERMISSIONS.entities.manage);
+
+  return [
+    { key: 'fieldName', label: 'Field Label', type: 'Text' },
+    // Only for holders of the manage permission
+    ...(canManage ? [{ key: 'internalCode', label: 'Internal Code', type: 'Text' as const }] : []),
+  ];
+}
+```
+
+For dropdown filters (fixed options or master data such as customers or users), use
+`type: 'Select'` with an options hook: `wayvo-data-patterns` skill → `store-reference.md`.
+
+How the search behaves, so a page is built (and tested) for it:
+
+- **Filter mode is chips.** The user picks a column, then an operator, then a value. There is no
+  bare free-text box: free text is a column like any other. For "search everything", add one
+  `Text` column on a filter-only attribute that joins the searchable columns
+  (`datasource-pattern.mdc`, "One free-text search over several columns") with
+  `defaultOperator: 'like'` (contains), and say so in its label ("Contains").
+- **The operators offered come from the column's `type`** (text: is, is not, contains, does not
+  contain, starts with, ends with, empty; numbers and dates their own). `defaultOperator` picks
+  the one a new chip starts with.
+- **The column picker lists columns alphabetically by label**, not in the order of the array.
+- A column's `key` is an attribute of the store's DataSource; the server checks every filter
+  against the definition.
+- **Plain-English mode** (when on: `config-externalization-pattern.mdc`, "Natural language
+  SmartSearch") sends the user's sentence, each column's key, label, type and operators, the first
+  options of a `Select`, and **the chips already applied** to the `fast` model, which answers with
+  chips. A second sentence therefore refines the current filters; clearing them starts over. The
+  model sees labels, not data: name columns the way users say them. It needs a model provider and
+  nothing else (no embeddings service). Without one the box says the search is unavailable and
+  filter mode keeps working.
+- An app sets the defaults for every list on `AppProvider`:
+  `DEFAULT_ENABLE_NATURAL_LANGUAGE_SEARCH` and `DEFAULT_SEARCH_INPUT_MODE` (`'chips'` or `'nl'`).
+  A list opts out with `enableNaturalLanguageSearch={false}`.
+- `store.setSmartSearchFilters(…)` shows as chips; `useStoreFilters(store)` reads them reactively.
+
+## 7. Sibling Sections on One Page (`PageTabs`)
+
+When one page holds several list views that belong together — each with its own store, filters
+and toolbar — make each a full `PageLayoutTemplate` and switch between them with `PageTabs`. The
+tab strip goes under the page header through `navSection`.
+
+```typescript
+// page-content.tsx
+import { type PageTab, PageTabs } from '@wayvo-ai/core/ui/components';
+
+const TABS: readonly PageTab[] = [
+  { value: 'connectors', label: 'Connectors', content: <ConnectorsSection /> },
+  { value: 'users', label: 'Users', content: <UsersSection /> },
+];
+
+export default function ScimPageContent() {
+  return <PageTabs tabs={TABS} navLabel="SCIM sections" />;
+}
+
+// components/users-section.tsx
+import { PageLayoutTemplate, PageTabsNav } from '@wayvo-ai/core/ui/components';
+
+export function UsersSection() {
+  const store = useScimUsersStore();
+  return <PageLayoutTemplate title="Users" store={store} navSection={<PageTabsNav />} /* … */ />;
+}
+```
+
+- **Do not put a `TabsList` above the sections.** It lands on a band of its own outside every
+  section's layout. `navSection` is inside the layout: under the title, above the filters.
+- **Do not hand-roll the tab state.** `PageTabs` keeps the active tab in the URL hash
+  (`#tab=users`) with `history: 'push'`, so Back/Forward move between tabs; controls `Tabs` so it
+  follows them; falls back to the default tab for a value that names no tab; and hands focus to the
+  incoming strip (each section renders its own copy), which keeps arrow-key traversal working.
+- `page.tsx` uses `<PageShell noPadding>` as for any `PageLayoutTemplate` page. Each section
+  needs its own `pageId` / `itemId` so saved searches and column views stay separate.
+- `PageTabsNav` renders nothing outside a `PageTabs`, so a section still renders by itself in a test.
+- Options: `defaultTab` (first tab otherwise), `urlKey` (only when two `PageTabs` share a page).
+- **Not for tabs inside one layout** — a detail page's Details / Schedule / Documents share one
+  header and are an ordinary `Tabs`: see `multi-tab-detail-page-pattern.mdc`. Sections that are
+  separate ROUTES use a `nav` of links in `navSection` instead (`ConnectionNav` in core's Flow).
+
+## 8. Key Rules
+
+- **PageShell** wraps the whole page in `page.tsx`; never add another `ErrorBoundary` or `Suspense`
+  inside it. If this repo has `src/components/core/page/page-shell.tsx`, import it from there
+  ("Importing `PageShell`" above). **PageLayoutTemplate** goes in `page-content.tsx`, not wrapped in PageShell again.
+- `dynamic()` import for page-content (code splitting).
+- Stores set `includeCount: true` for pagination.
+- Separate hooks for store, table columns and search columns; edit forms in their own files.
+- Default exports for Next.js pages and dynamically imported content (the exception to named exports).
+- Who may open the page is the sidebar entry's `requires` (section 9), never a role check in the page.
+
+## 9. Page Access (`requires` on the sidebar entry)
+
+A page is reachable when its sidebar declaration's `requires` passes: a permission, `AUTHENTICATED`
+(any signed-in, non-guest user) or `PUBLIC` (exempt routes only). `roles` / `isHidden` on an entry
+fail boot.
+
+**A new page starts with its permissions.** Before writing the page, give its resource `view`,
+`export` and `manage` in the app's tree (`src/lib/common/permissions.ts`, the explicit form, since the
+shorthand's `manage` implies only `view`; `.cursor/rules/permissions-pattern.mdc`), with
+`defaultRoles` naming who gets each by default, then run `pnpm wayvo grants:new --write` for the
+grant migration:
+
+```typescript
+entities: {
+  title: 'Entities',
+  permissions: {
+    view: { title: 'View entities', description: 'Open the entities page and see every entity.', defaultRoles: [APP_ROLES.clerk, CORE_ROLES.admin] },
+    export: { title: 'Export entities', description: 'Download the entities list as CSV or Excel.', implies: ['entities.view'], defaultRoles: [CORE_ROLES.admin] },
+    manage: { title: 'Manage entities', description: 'Create, change and delete entities.', implies: ['entities.export'], defaultRoles: [CORE_ROLES.admin] },
+  },
+},
+```
+
+Then wire every surface of the page to it: the sidebar entry and its hidden detail pages require
+`view`; the page's DataSource uses `view` / `manage` / `export` for read / write / export
+(`.cursor/rules/datasource-pattern.mdc`); a server action requires `view` when it only reads and
+`manage` when it changes anything. `AUTHENTICATED` is for pages every signed-in user should have (their
+own profile, their own work), never a stand-in for a page that has no permission yet.
+
+```typescript
+import { AUTHENTICATED } from '@wayvo-ai/core/common';
+import { APP_PERMISSIONS } from '@/lib/common/permissions';
+
+{ title: 'Entities', pagePath: '/work/entities', icon: 'Boxes', requires: APP_PERMISSIONS.entities.view },
+{ title: 'Entity', pagePath: '/work/entities/detail', icon: 'Box', requires: APP_PERMISSIONS.entities.view, hidden: true },
+{ title: 'My work', pagePath: '/work/mine', icon: 'User', requires: AUTHENTICATED },
+```
+
+- `checkPageAccess` decides from the raw declarations, segment-aware: `/orders` admits
+  `/orders/42` but not `/orders-admin`, and the most specific declared route decides
+  (`/orders/admin` declared with its own permission is not admitted by `/orders`). Hidden entries
+  count. A path no entry governs is refused: declare every page (`hidden: true` for detail pages).
+- `hidden: true` and `hiddenWhen: (session) => boolean` (evaluated on the server per request) hide
+  the link only; the URL stays reachable to whoever passes
+  `requires`. `flag:` removes the page and denies its URL while the flag is off.
+- A control the user may not use stays visible and disabled, with the missing permission as its
+  tooltip; never hide it by permission. `Button`, `DropdownMenuItem`, `Switch`, the fields and a
+  `TableAction` take `requires={P}` and do it themselves. Otherwise `useMissingPermission(P)`
+  (`@wayvo-ai/core/hooks`) returns the reason, or `null` when the user holds `P`
+  (`missingPermissionReason(P)` outside a hook). `PageLayoutTemplate` disables Add new, editing (rows
+  open read-only), Delete and export by its DataSource's `access` on its own; pass
+  `addButtonDisabledReason`, `editReadOnlyReason` or `exportDisabledReason` only for another reason
+  (they win). The action or DataSource the control calls enforces the same permission.
+
+```tsx
+<Button requires={APP_PERMISSIONS.entities.manage} onClick={approve}>Approve</Button>
+
+// EntitiesDS: access: fullAccess(APP_PERMISSIONS.entities.manage) — the template disables Add new,
+// editing, Delete and export for a user without it. A reason of the page's own still goes in:
+<PageLayoutTemplate
+  editReadOnlyReason={(rowId) => (isClosed(rowId) ? 'This entity is closed.' : null)}
+  /* ... */
+/>
+```
+

@@ -1,0 +1,40 @@
+---
+description: App-to-app messaging — publishEvent, defineEventHandler, EventRejected, the communication rules
+globs: src/**/*.ts,src/**/*.tsx
+alwaysApply: false
+---
+
+# App-to-app messaging
+
+Setup: `docs/consumer-setup/messaging.md` in the core repo.
+
+## The communication rules
+
+1. No app reads another app's database. Ever.
+2. Cross-app updates and their success or failure responses travel through transactional outboxes
+   and Pub/Sub.
+3. Synchronous APIs serve queries and read-only lookups.
+4. Multi-step processes run through Core workflows and durable functions.
+
+## Publishing
+
+`publishEvent(client, { topic, type, payload, orderingKey?, attributes? })` from
+`@wayvo-ai/core/server`, on the transaction doing the work. Never publish outside it, and never call
+a broker client directly: the outbox is what makes the event and the work one commit.
+
+Use `orderingKey` only where order matters (the appointment id, say). Writers on one key serialize
+until they commit: publish after taking your row locks, and take several keys in sorted order.
+
+## Consuming
+
+`defineEventHandler({ subscription, eventTypes, handler })`, listed on `ServerConfig.eventHandlers`.
+
+- The handler runs at most once per event, in one transaction with the inbox row. Do all database
+  work on the `client` it receives.
+- `event.payload` is `unknown`: parse it. The producer is another app, on its own release.
+- `publishEvent(client, …)` in the handler replies atomically with the work.
+- `throw new EventRejected(message, reply?)` for a business refusal. Any other throw retries.
+- HTTP calls and emails inside a handler are not protected and can run more than once. Send them
+  through an outbox, or make them idempotent.
+- Ordering holds through normal delivery, not across dead-letter replay. Compare `event.sequence`
+  with your stored version where a stale replay would do harm.

@@ -1,0 +1,371 @@
+---
+description: Testing patterns for unit, component/hook, and e2e tests
+globs: "**/*.test.ts, **/*.test.tsx, **/*.browser.test.tsx, e2e/**/*.spec.ts"
+alwaysApply: false
+---
+
+# Testing Patterns
+
+| Test | File | Runner |
+|---|---|---|
+| Pure logic: functions, reducers, server modules, actions, DataSources | `<name>.test.ts`, next to the source | Vitest `unit` project (Node) |
+| Anything that renders React: component, page, hook via `renderHook` | `<name>.browser.test.tsx`, next to the source | Vitest `browser` project (real Chromium, `vitest-browser-react`) |
+| E2E and visual regression | `e2e/*.spec.ts` | Playwright |
+
+## Component and hook tests run in browser mode
+
+**Every NEW test that renders React is a `*.browser.test.tsx` file**, using `vitest-browser-react` and
+the `page`/locator API from `vitest/browser`. Never `@testing-library/react` plus a
+`// @vitest-environment jsdom` docblock.
+
+**Why:** jsdom cannot see layout, hit-testing, pointer capture, `ResizeObserver`, or how portals and
+popovers really behave. A dialog that renders nothing, a Radix `Select` that cannot be driven, a
+panel collapsed to 0px by a broken `h-full` chain: all pass a jsdom test and ship. The `browser`
+project runs real Chromium with this app's stylesheet (`src/app/globals.css`, Tailwind wired in for
+this project only), so those bugs fail a test instead.
+
+Running:
+
+- `pnpm test --run` runs both projects (what CI runs); `pnpm test:browser` the browser project only.
+- One file: `pnpm test --run path/to/file.browser.test.tsx` (Vitest picks the project whose
+  `include` matches).
+- First run on a fresh machine: `pnpm exec playwright install chromium`. CI installs it in
+  `.github/workflows/ci.yml` before the test step.
+
+Worked examples: search the repo for `*.browser.test.tsx`; every app has at least one for a real
+component, plus `src/test/core-barrels.browser.test.ts`.
+
+### Component example
+
+```tsx
+/* Copyright (c) 2024-present Wayvo Corp. */
+
+import { useState } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { page } from 'vitest/browser';
+import { cleanup, render } from 'vitest-browser-react';
+import { ReviewPanel } from './review-panel';
+
+// A vi.mock factory must supply every export the import graph uses: spread importOriginal.
+vi.mock('@wayvo-ai/core/ui/components', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@wayvo-ai/core/ui/components')>()),
+  useRowAtId: vi.fn(() => ({ id: 'r1', status: 'pending' })),
+}));
+
+// A controlled component gets a small harness that owns the state the page would own, so a real
+// click is reflected back into the DOM.
+function Harness({ onApprove }: { onApprove: () => void }) {
+  const [checked, setChecked] = useState<string[]>([]);
+  return (
+    <ReviewPanel
+      checkedItemIds={checked}
+      onToggleItem={(id) => setChecked((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))}
+      onApprove={onApprove}
+    />
+  );
+}
+
+afterEach(async () => {
+  await cleanup();
+  vi.restoreAllMocks();
+});
+
+describe('ReviewPanel (browser)', () => {
+  it('enables Approve once the item is ticked with a real click', async () => {
+    const onApprove = vi.fn();
+    await render(<Harness onApprove={onApprove} />);
+
+    const approve = page.getByRole('button', { name: 'Approve' }); // exact match (see gotchas)
+    await expect.element(approve).toBeDisabled();
+    await page.getByText('Reconcile bank statement').click();
+    await approve.click();
+
+    expect(onApprove).toHaveBeenCalledTimes(1);
+    await expect.element(page.getByTestId('status')).toMatchTextContent(/approved/i);
+  });
+
+  it('lays the item and its note out on one row', async () => {
+    await render(<Harness onApprove={() => {}} />);
+    const label = page.getByText('Reconcile bank statement').element().getBoundingClientRect();
+    const note = page.getByRole('textbox').first().element().getBoundingClientRect();
+    // Real layout: only true when the stylesheet loaded and the grid classes apply.
+    expect(note.left).toBeGreaterThan(label.right);
+    expect(note.top).toBeLessThan(label.bottom);
+  });
+});
+```
+
+### Hook example
+
+`renderHook` from `vitest-browser-react` is **async**: await it (and `rerender`), then read
+`result.current`.
+
+```tsx
+import { describe, expect, it, vi } from 'vitest';
+import { renderHook } from 'vitest-browser-react';
+import { useEntityStore } from './use-entity-store';
+
+vi.mock('@wayvo-ai/core/client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@wayvo-ai/core/client')>()),
+  useStore: vi.fn((config) => ({ rows: [], isLoading: false, executeQuery: vi.fn(), ...config })),
+}));
+
+describe('useEntityStore', () => {
+  it('reacts to a rerender', async () => {
+    const { result, rerender } = await renderHook((props) => useEntityStore(props), {
+      initialProps: { limit: 20 },
+    });
+    expect(result.current.datasourceId).toBe('Entity');
+    await rerender({ limit: 50 });
+    expect(result.current.limit).toBe(50);
+  });
+});
+```
+
+### How the browser project is wired (read before debugging it)
+
+`@wayvo-ai/core` is built for Next.js, and Vite is not Next. The `browser` project in
+`vitest.config.ts` and `src/test/setup.browser.ts` carry a small compatibility layer; without it no
+test can import the `@wayvo-ai/core/ui/*` entrypoints:
+
+- **Server actions are stubbed.** Next compiles a client import of a `'use server'` module into a
+  server-action reference; Vite would bundle the server module (`node:fs`, `pg`, `@/auth`) into the
+  browser. The `wayvo:stub-server-actions` optimizer plugin replaces each one in `@wayvo-ai/core`
+  with same-named stubs that **throw when called**: a component that calls one needs it mocked
+  (`vi.mock` the module, or stub `fetch` at `/api/action` for `useQuery`). This app's own
+  `'use server'` files are not stubbed; mock those per test.
+- **`process` is shimmed** in `setup.browser.ts` (`process.env.NODE_ENV = 'test'`): Next polyfills
+  it in the browser, and `next/navigation`, `next/link` and several libraries read it at load.
+- **Core's lazily imported packages** (`streamdown`, `react-markdown`, `remark-gfm`) are aliased to
+  the copies core resolves, so the app need not declare them.
+- **tsconfig `paths` that point at core's `dist` barrels are redirected** to the package specifier
+  (`coreBarrelsViaPackageExports` wraps `vite-tsconfig-paths`). Followed literally they serve core's
+  ~900 dist files raw, and Vite does not convert CommonJS packages imported from inside
+  `node_modules` ("does not provide an export named 'default'"). An app that wraps `PageShell`
+  imports the wrapper by its app path in tests too (see `.cursor/rules/project.mdc`); no `ui` alias.
+- **`optimizeDeps.include`** pre-bundles what nearly every component reaches (the narrow core
+  entrypoints, `clsx`, `tailwind-merge`, `lucide-react`, `date-fns`, …); see the gotcha below.
+- `src/test/core-barrels.browser.test.ts` is the canary: if a core upgrade makes a barrel unloadable
+  under Vite, it fails there, by name. Fix the layer, never delete the test.
+- `setup.browser.ts` carries none of `setup.ts`'s jsdom stubs or suite-wide mocks (no `@/auth`
+  mock, no `ResizeObserver` stub). Mock what the component needs in the test file, e.g.
+  `vi.mock('next/navigation', …)` for a component that calls `useRouter`.
+- Importing a large entrypoint such as `@wayvo-ai/core/ui/components` costs a test file several
+  seconds; a component that only needs `@/components/ui/*` primitives stays fast.
+
+### Browser-mode gotchas (checklist)
+
+- [ ] **String locators are EXACT and case-sensitive** (`browser.locators.exact` resolves to
+      `true`; the `@default false` in its `.d.ts` is stale). `getByText('Total')` does not match
+      "Total: 5"; `getByRole('button', { name: 'Save' })` does not match "Save changes". Pass
+      `{ exact: false }` or a regex. An accessible name includes nested text (a button with a count
+      badge is named "In Review 7").
+- [ ] `toHaveTextContent` is an EXACT match: use `toMatchTextContent` for substrings or a regex.
+- [ ] A `vi.mock` factory must supply every named export the import graph uses. The browser links
+      the mock as a real ES module, so a missing one is a `SyntaxError` before any test runs (jsdom
+      gave `undefined`). Mock partially: `vi.mock(path, async (importOriginal) => ({ ...(await
+      importOriginal()), … }))`.
+- [ ] `vi.restoreAllMocks()` does not clear call counts on a plain `vi.fn()` created inside a hoisted
+      `vi.mock` factory: call `.mockClear()` on it in `afterEach` when tests share it.
+- [ ] A dependency Vite first meets mid-run re-optimizes and reloads, failing the in-flight test
+      ("Vite unexpectedly reloaded a test", sometimes "Invalid hook call": two copies of React). A
+      warm local cache hides it; CI's cold cache does not, so look at the first CI run after a new
+      heavy import. Add the package it names to `optimizeDeps.include` in `vitest.config.ts`.
+- [ ] CSS transitions are real: right after a click a computed style may be mid-animation. Poll with
+      `expect.poll(() => …)` or `expect.element(…)`.
+- [ ] `locator.click({ force: true })` lands a real pointer event on a disabled control: use it to
+      prove `disabled` blocks the handler.
+- [ ] Assert layout with `element().getBoundingClientRect()` on something only the stylesheet
+      produces (an exact `gap`, a `max-w-*` cap, a grid row). "Side by side" proves nothing for
+      inline elements.
+- [ ] Clean up in `afterEach`: `await cleanup()`, `vi.restoreAllMocks()`. Failure screenshots land
+      in `.vitest/attachments/` (gitignored).
+
+
+**Tables in browser tests:** under `NODE_ENV=test`, `useAutoSizer` reports a fixed 1200×800 instead of
+measuring, so a table's rows can draw over its footer. Click footer controls through a locator, not by
+position.
+## Legacy jsdom component tests (existing files only)
+
+Existing `*.test.tsx` component and hook tests on `@testing-library/react` + jsdom are not being
+mass-migrated; they keep running and are maintained as they are. When one is substantially
+rewritten, move it to `*.browser.test.tsx`. Never start a new file in this style. Their shape, for
+reading them:
+
+```tsx
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+
+it('handles user interaction', async () => {
+  const user = userEvent.setup();
+  render(<MyComponent onSubmit={onSubmit} />);
+  await user.type(screen.getByRole('textbox'), 'Hello');
+  await user.click(screen.getByRole('button', { name: /submit/i }));
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('Hello'));
+});
+```
+
+`src/test/setup.ts` is the `unit` project's setup (jsdom stubs, suite-wide mocks). The browser
+project uses `src/test/setup.browser.ts` and shares none of it.
+
+## Testing server actions
+
+Call the definition's `handler` directly with a mock client and a session.
+
+**`@wayvo-ai/core/server` and `@wayvo-ai/core/ds` do not load in the `unit` project** (they import
+`server-only` and Next's server modules), so a test of anything that imports them mocks the barrel
+with a factory that supplies every name the module under test uses at import time and at run time.
+**Never `importOriginal` here:** it loads the real barrel and fails the same way. (In the `browser`
+project the opposite holds: there a partial mock must spread `importOriginal`.) Types still come
+from the real barrel with `import type`.
+
+```typescript
+/* Copyright (c) 2024-present Wayvo Corp. */
+
+import { describe, expect, it, vi } from 'vitest';
+import type { PgPoolClient } from '@wayvo-ai/core/server';
+import type { Session } from '@wayvo-ai/core/auth';
+import { APP_PERMISSIONS } from '@/lib/common/permissions';
+import { getSalesChart } from './chart-actions';
+
+// `defineAction` returns its argument, so the real schema, requirement and handler are tested.
+// A hand-built session has no loaded access, so every permission check refuses it (fail closed);
+// `roles` on it grants nothing. A handler that calls `authorize` gets its answer from the mock.
+vi.mock('@wayvo-ai/core/server', () => ({
+  defineAction: (definition: unknown) => definition,
+  authorize: vi.fn(() => true),
+}));
+
+function createMockClient(rows: unknown[] = []): PgPoolClient {
+  return { query: vi.fn().mockResolvedValue({ rows }) } as unknown as PgPoolClient;
+}
+
+const session = { id: 'test-session', user: { id: 'user-123', userName: 'testuser' } } as Session;
+
+describe('getSalesChart', () => {
+  it('requires the view permission', () => {
+    expect(getSalesChart.requires).toBe(APP_PERMISSIONS.sales.view);
+  });
+
+  it('refuses an input the schema does not allow', () => {
+    expect(getSalesChart.input.safeParse(['2024-01-01']).success).toBe(false);
+  });
+
+  it('passes the date range to the query', async () => {
+    const client = createMockClient([{ date: '2024-01-01', revenue: 1000 }]);
+
+    const result = await getSalesChart.handler(client, session, '2024-01-01', '2024-12-31', 'month');
+
+    expect(result).toEqual([{ date: '2024-01-01', revenue: 1000 }]);
+    expect(client.query).toHaveBeenCalledWith(
+      expect.stringContaining('DATE_TRUNC'),
+      expect.arrayContaining(['2024-01-01', '2024-12-31']),
+    );
+  });
+});
+```
+
+- A module that imports the actions index (or the DataSource registry) loads every definition in
+  it: once one of them imports a server barrel, every such test needs the mock.
+- An error "… is not a function" or "does not provide an export named …" from a mocked barrel means
+  the factory is missing a name the module imports: add it.
+- Tests never write the shared `wv_audit_events` table: give the factory a `recordAuditEvent`
+  (and family) `vi.fn()` when the handler records one.
+- In an app with a transaction-control boundary test (`src/test/transaction-control.test.ts`), a
+  mock that issues `BEGIN` / `COMMIT` itself lives under `__tests__/`: raw transaction statements
+  are allowed only there.
+
+## Testing a DataSource definition
+
+A definition is data, so its test asserts it: the id and table, one attribute per column with the
+right type, the access spec, and that the registry lists it. The definition imports
+`@wayvo-ai/core/ds`, which does not load in the `unit` project; everything a definition spreads
+(`DefaultDataSource`, `DefaultAttribute`, `DefaultCalculatedAttribute`, `WhoColumnDescriptions`,
+`accessSpec`, `fullAccess`, `readOnlyAccess`) is also exported from `@wayvo-ai/core/common`, which
+does, so point the mock at it. No copied stub.
+
+```typescript
+import { describe, expect, it, vi } from 'vitest';
+import { APP_PERMISSIONS } from '@/lib/common/permissions';
+import { DataSources } from '@/lib/server/ds/defs';
+import { EntityDataSource } from '../EntityDS';
+
+vi.mock('@wayvo-ai/core/ds', () => import('@wayvo-ai/core/common'));
+// Only when a definition in the registry imports the server barrel (a hook reading the session, say):
+vi.mock('@wayvo-ai/core/server', () => ({ getSessionTimeZone: () => undefined }));
+
+const attribute = (code: string) => EntityDataSource.attributes.find((a) => a.code === code);
+
+describe('EntityDataSource', () => {
+  it('is registered under its id', () => {
+    expect(DataSources.Entity).toBe(EntityDataSource);
+  });
+
+  it('maps every column', () => {
+    expect(attribute('id')).toMatchObject({ column: 'id', primary: true, defaultValue: 'UUID' });
+    expect(attribute('amount')).toMatchObject({ column: 'amount', type: 'Number' });
+  });
+
+  it('reads with view, writes with manage, exports with export', () => {
+    expect(EntityDataSource.access).toMatchObject({
+      query: APP_PERMISSIONS.entities.view,
+      insert: APP_PERMISSIONS.entities.manage,
+      export: APP_PERMISSIONS.entities.export,
+    });
+  });
+});
+```
+
+A hook (`preQuery`, `beforeInsert`, …) is a plain function on the definition: call it with a mock
+client and a session. What the SQL does is proved against a real Postgres, not a mock.
+
+## E2E (Playwright)
+
+```typescript
+/* Copyright (c) 2024-present Wayvo Corp. */
+
+import { expect, test } from '@playwright/test';
+
+test('shows the server error', async ({ page }) => {
+  // /api/action posts [actionName, ...params]; answer one action, pass the rest through.
+  await page.route('/api/action', async (route) => {
+    const body = route.request().postDataJSON();
+    if (body[0] === 'getEntities') {
+      await route.fulfill({ status: 200, json: { status: 'ERROR', message: 'Server error' } });
+    } else {
+      await route.continue();
+    }
+  });
+  await page.goto('/entities');
+  await expect(page.getByText('Server error')).toBeVisible();
+});
+```
+
+Keep sign-in in a reusable helper (e.g. `e2e/fixtures/auth.ts` with `loginAsUser(page)`) called from
+`test.beforeEach`. Visual regression:
+
+```typescript
+await page.goto('/dashboard');
+await page.waitForLoadState('load'); // not 'networkidle': pages hold SSE open, so it never fires
+await page.waitForSelector('[data-testid="dashboard-content"]');
+await expect(page).toHaveScreenshot('dashboard.png', { fullPage: true, animations: 'disabled' });
+```
+
+## Commands
+
+```bash
+pnpm test                      # watch, both projects
+pnpm test --run                # once (CI)
+pnpm test --run path/to/file.test.ts
+pnpm test:browser              # browser project only
+pnpm test --coverage           # coverage report
+pnpm test:e2e                  # Playwright
+```
+
+The app's `package.json` may add e2e UI and visual-regression scripts; check it.
+
+## Best practices
+
+- Prefer accessible queries (role, label, text) over `data-testid`.
+- Row ids are UUIDv7, as in production: `generateUUID()` from `@wayvo-ai/core/common`. Never import
+  `uuid`; `crypto.randomUUID()` only for throwaway labels and secrets, never row ids.

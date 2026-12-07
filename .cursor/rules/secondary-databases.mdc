@@ -1,0 +1,242 @@
+---
+description: Reading from a named secondary Postgres database — the `databases` config block, `withDatabase`, `database` on DataSources and metrics, and Command Center schemas on a secondary
+globs: ["src/**/*.ts", "config/*.yml"]
+alwaysApply: false
+---
+
+# Secondary databases
+
+An app can read from Postgres databases other than its own. Name them in config, read them with
+`withDatabase`. Core's own tables (`wv_*`, `cc_*`), sessions, audit, SSE and migrations stay on the app's
+database, called the primary.
+
+Secondary databases are **read-only**. There are no cross-database joins: one statement runs on one
+database.
+
+## Config
+
+```yaml
+# config/default.yml
+databases:
+  datalake:
+    host: dl.internal
+    port: 5432
+    database: lake
+    user: app_reader
+    sslMode: require          # disable | no-verify | require | verify-full
+    poolMax: 10
+    statementTimeoutMs: 60000
+```
+
+```yaml
+# config/env.yml: the secret comes from the environment
+databases:
+  datalake:
+    password: DL_DATABASE_PASSWORD
+```
+
+- Give `url`, or the parts (`host`, `port`, `database`, `user`, `password`). Not both.
+- A name is lower-case letters, digits and underscores. `primary` is reserved.
+- `sslCaFile` is a CA bundle for that database. The global `PG_SSL_*` variables apply to the primary only.
+- `searchPath` is optional, a comma list of schema names. Schema-qualify names in SQL anyway.
+- **Use a role that can only read.** Core also asks each connection for a read-only session and refuses to
+  use one that did not keep it. That check is a second layer, not the permission boundary.
+- **Poolers.** A transaction-mode pooler drops session settings, so the check fails. Connect directly or use
+  session pooling. If neither is possible and the role can only read, set `sessionReadOnly: false`
+  (`searchPath` is then refused too). A bare name then resolves only through the role's own default
+  search path, so every DataSource on that database names its `schema` and every SQL statement
+  qualifies its tables.
+
+### Alias mode
+
+```yaml
+databases:
+  datalake:
+    usePrimary: true
+```
+
+The name gets its own pool on the primary's read-only URL. Use it to write `withDatabase('datalake', …)`
+before the second database exists, and in one-database dev and test setups. Cut over by replacing
+`usePrimary` with the real connection; no code changes. Flush the query cache after a cutover.
+
+## Reading
+
+```ts
+import { withDatabase } from '@wayvo-ai/core/server';
+
+const orders = await withDatabase('datalake', (dl) =>
+  dl.query('SELECT order_key, status FROM reporting.orders WHERE partner_id = $1', [partnerId]),
+);
+```
+
+`withDatabase` checks out a client, runs the callback and always releases it. It works in action handlers,
+routes, jobs and DataSource hooks.
+
+### One payload from both databases
+
+```ts
+export const getOrderWithNotes = defineAction({
+  name: 'getOrderWithNotes',
+  requires: APP_PERMISSIONS.orders.view,
+  input: z.tuple([z.string()]),
+  handler: async (client, session, orderKey) => {
+    const [order, notes] = await Promise.all([
+      withDatabase('datalake', (dl) =>
+        dl.query('SELECT … FROM reporting.orders WHERE order_key = $1', [orderKey]),
+      ),
+      client.query('SELECT … FROM app_order_note WHERE order_key = $1', [orderKey]),
+    ]);
+    return { order: order.rows[0] ?? null, notes: notes.rows };
+  },
+});
+```
+
+- `client` is the primary request client, as always. The two queries use different connections, so
+  `Promise.all` is safe. Never run two queries at once on one client.
+- Join in memory by key: fetch keys from one side, then `= ANY($1)` on the other. Never pull an unbounded
+  set to join in JavaScript.
+- The two sides are not one snapshot. A row can exist on one side before the other has it.
+
+### Options
+
+```ts
+// Several statements that must agree with each other
+await withDatabase('datalake', fn, { snapshot: true });
+
+// A statement timeout for this call
+await withDatabase('datalake', fn, { timeoutMs: 15_000 });
+```
+
+- `snapshot: true` runs one REPEATABLE READ, READ ONLY transaction. `queryCached` skips the cache inside it.
+- `timeoutMs` bounds each statement, not the whole callback.
+
+## DataSources
+
+A DataSource reads a secondary by naming it. Pages, stores, exports, MCP and the external API need no
+change: every caller keeps passing its own client and core checks out the right one.
+
+```ts
+export const OrdersDS: DataSource<Order> = {
+  ...DefaultDataSource,
+  id: 'Orders',
+  database: 'datalake',
+  schema: 'reporting',
+  tableName: 'orders',
+  readOnly: true,
+  access: readOnlyAccess(ORDERS_VIEW),
+  attributes: [/* every attribute insert: false, update: false */],
+};
+```
+
+- `readOnly: true` is required, the access spec may not grant insert, update or delete, and `audit` and
+  `publishSSE` must be unset. Registration fails with one error listing every DataSource that breaks this
+  or names a database that is not configured.
+- **`readOnlyAccess(P)` grants `query` only**, so Export stays disabled for everyone. When the page
+  exports, write the spec out: `access: { query: ORDERS_VIEW, export: ORDERS_EXPORT }`. `accessSpec`
+  cannot express it: it always takes a `write`, which this DataSource may not grant.
+- `tableName` is the bare table; the schema goes in `schema` (`tableName: 'reporting.orders'` is
+  quoted as one identifier and fails).
+- Joins and calculated attributes must stay inside that database.
+- A DataSource with no `database` always reads the primary, even when queried from inside `withDatabase`.
+
+### Hooks
+
+In `preQuery`, `preQuery2`, `postQuery` and `beforeExport`, `client` is the client the DataSource's SQL
+runs on: the secondary, for a DataSource that names one. To read the app's own tables from a hook, use
+`getPrimaryClient()`:
+
+```ts
+preQuery: async ({ query, session, getPrimaryClient }) => {
+  const primary = await getPrimaryClient?.();
+  const scope = await primary?.query('SELECT partner_id FROM app_user_partner WHERE user_name = $1', [
+    session.user.userName,
+  ]);
+  // … add the scope to query.filters
+  return query;
+},
+```
+
+- Core passes `getPrimaryClient` on every call. It is typed optional so a test that calls a hook directly
+  keeps compiling.
+- It may be read-only. Never write through it.
+- **In an export, never query `client` from `postQuery`:** it is streaming rows, and the query would wait
+  on the stream while the stream waits on the hook. `getPrimaryClient()` is a separate connection there.
+
+## Metrics
+
+```ts
+export const openOrders = defineMetric({
+  id: 'open_orders',
+  database: 'datalake',
+  // …
+});
+```
+
+The query runs on that database, in every caller: pages, the chat tool, MCP. Boot fails on a name that is
+not configured. A function metric's `client` is on the metric's database; a metric it runs through
+`executeMetric` runs on that metric's own database.
+
+## Command Center
+
+A domain schema (Command Center → Settings → Domain Schemas) can name the database its tables and views
+are in. One domain may hold schemas from different databases.
+
+```yaml
+# config/default.yml
+features:
+  commandCenter:
+    enabled: true
+    secondarySchemas:
+      enabled: true     # WAYVO_CC_SECONDARY_SCHEMAS_ENABLED
+```
+
+With the flag off, a schema that names a database is refused when it is saved and when its domain is
+loaded. With it on, the schema editor shows a Database field listing the configured databases.
+
+What it changes:
+
+- **One query reads one database.** The model is told which tables are where and that they cannot be
+  joined. A query that spans databases is refused before it runs; the model then queries each side.
+- **Catalog names on a secondary must be schema-qualified** (`reporting.orders`, `public` included), and a
+  table name can be listed under one database only within a domain. The save fails otherwise.
+- **A bare table name in SQL always means the app database.**
+- Metrics run on their own `database`, whatever the domain. Knowledge bases, memories and skills stay on
+  the app database.
+- **Evals:** a query that read a different database than the golden fails with the reason
+  `routing_mismatch`.
+- **Changing a schema's database later** changes what its stored SQL reads. Cached chat results are
+  dropped, examples are re-resolved every turn (one that no longer validates is left out), and history
+  rows keep the database they ran on.
+- Scheduled chats run through the older agent path and read the app database only.
+
+Seeding a schema by SQL: set `cc_domain_schemas.database_name`. Nothing checks it on insert, so the domain
+fails to load if the catalog breaks the rules above; check it in the editor's validation.
+
+## Rules
+
+- **Do not pass the secondary client on to code that expects the primary.** `invokeAction` and
+  `postDataSource` throw when handed one. Inside the callback, call your own read functions only.
+- **Do not write.** A write fails in the database with `25006`.
+- **Advisory locks are per database.** A lock taken on a secondary does not coordinate with the primary.
+- **64-bit keys.** `int8` arrives as a JavaScript number on every pool; expose a wide key as text.
+- **When the database is down**, the callback's caller gets `DatabaseUnavailableError` (so does a
+  DataSource on that database). Through `createErrorResponse` a user sees "This data is temporarily
+  unavailable", or the database's own `unavailableMessage` from config: plain text, or a message of a
+  registered catalog in the user's language.
+
+  ```yaml
+  databases:
+    datalake:
+      unavailableMessage: { catalog: 'app.lake', key: 'unavailable' }  # or 'OMS data is temporarily unavailable.'
+  ```
+
+  Every user who can read that database may see this text, so name a message written for them, never
+  one meant for a restricted page. A holder of `core.diagnostics.view` sees the technical detail; the
+  error popup marks it as shown only to admins and gives what other users see (`userMessage` on the
+  error envelope). Set the key only once every process reading the config runs a core that knows it:
+  an older core rejects it.
+
+## Diagnostics
+
+`/api/health` lists each secondary pool that has been opened under `services.database.databases`. Devtools
+shows host, database, user and pool size for each configured database, never a password or URL.

@@ -1,0 +1,517 @@
+---
+description: Store pattern for state management with DataSources
+globs:
+  - "src/**/use-store.ts"
+  - "src/**/useStore.ts"
+  - "src/**/*-store.ts"
+  - "src/**/page-content.tsx"
+  - "src/**/*Dialog.tsx"
+  - "src/**/*Form.tsx"
+---
+
+# Store Pattern
+
+The store is a **valtio-based reactive state system** wrapping DataSource CRUD: automatic UI updates,
+dirty tracking and server sync. Choosing between one store and a view + staging pair for an edit flow:
+`store-staging-pattern.mdc`.
+
+## Core Concepts
+
+- **Identity.** A store's key is `${alias}-${datasourceId}-${page}`. Every `useStore` call with the
+  same key returns the **same instance**, app-wide; the first call's config wins, so a different config
+  needs a different alias.
+- **Row status** (`_status`): `Q` queried (unchanged), `I` insert pending, `U` update pending, `D`
+  delete pending, `N` new local-only (never saved).
+- **After `save()`, the store refreshes itself** and every component using it re-renders. Never call
+  `executeQuery()` or `refresh()` on the same store after `save()`.
+
+### When to use `useStore` vs `useQuery` / `useMutation`
+
+When a DataSource exists, prefer `useStore` for any page that **edits**: no `useState` for local edits,
+no `useRef` server snapshot, no equality checks — dirty tracking, `save()` and `resetStore()` come free.
+
+| Scenario | Use | Why |
+|----------|-----|-----|
+| CRUD with edit/save/cancel | `useStore` | Change detection, batch save, revert on cancel |
+| Several related stores saving together | `useStore` + `Promise.all([a.save(), b.save()])` | Parallel save, unified dirty state |
+| Read-only views with computed/joined data | `useQuery` | A DataSource can't do ad hoc JOINs or computed columns |
+| One-off operations that navigate away | `useMutation` | Delete, duplicate — no local state to track |
+| Updating sharing/permissions on an entity | `useStore` + `updateRow()` + `save()` | One mechanism instead of a separate mutation |
+
+Example — a dashboard detail page: `useStore<Dashboards>` (layout, visibility, sharing) and
+`useStore<DashboardWidgets>` save together; the list page uses `useQuery('getMyDashboards')` (needs a
+computed `widgetCount` JOIN); delete uses `useMutation('deleteDashboard')` (navigates away).
+
+---
+
+## Store Configuration
+
+Always wrap each store in a custom hook so its config is defined once:
+
+```typescript
+// src/app/(secure)/module/feature/hooks/use-store.ts
+import type { Entity } from '@/lib/common/ds/types/module/Entity';
+import { useStore } from '@wayvo-ai/core/client';
+
+// List page
+export function useEntityListStore() {
+  return useStore<Entity>({
+    datasourceId: 'Entity',
+    page: 'entity-page',
+    alias: 'entity-list',
+    limit: 20,
+    includeCount: true,     // pagination
+    autoQuery: true,        // fetch on mount
+    sort: { createdAt: -1 },
+  });
+}
+
+// Detail page / dialog form: single record, queried manually by id.
+// A dialog gets its own alias, separate from the list's.
+export function useEntityDialogStore() {
+  return useStore<Entity>({ datasourceId: 'Entity', page: 'entity-page', alias: 'entity-dialog', limit: 1, autoQuery: false });
+}
+
+// Lookup / ComboboxInput data: project only the fields you need
+export function useUserLookupStore() {
+  return useStore<Users>({
+    datasourceId: 'Users',
+    page: 'user-lookup',
+    alias: 'user-combobox',
+    limit: 50,
+    autoQuery: false,
+    select: ['userName', 'displayName', 'email'],
+  });
+}
+```
+
+Full Select/ComboboxInput pattern (options hooks, SmartSearch Select columns, form integration): the
+`wayvo-ui-patterns` and `wayvo-data-patterns` skills.
+
+### Props reference
+
+| Prop | Type | Default | Description |
+|------|------|---------|-------------|
+| `datasourceId` | `string` | Required | DataSource name |
+| `page` | `string` | Required | Page identifier (part of the key) |
+| `alias` | `string` | Required | Instance identifier (part of the key) |
+| `limit` | `number` | `20` | Page size |
+| `autoQuery` | `boolean` | `false` | Fetch on mount |
+| `autoRefresh` | `boolean` | `false` | Real-time updates (see Advanced) |
+| `includeCount` | `boolean` | `false` | Total count for pagination |
+| `filterLocally` | `boolean` | `false` | Client-side filtering when the full dataset is loaded |
+| `select` | `string[]` | — | Field projection |
+| `match` | `object` | — | Default equality filters |
+| `filters` | `Filter[]` | — | Default filters with operators |
+| `sort` | `object` | — | Default sort (signed priority, below) |
+| `childStores` | `{ store, fieldMapping }[]` | — | Owned child stores (see Parent-Child) |
+| `invalidateOnSave` | `string[]` | — | Query action names to invalidate on save |
+| `invalidateStoresOnSave` | `StoreIdentifier[]` | — | Other stores to refresh on save |
+
+### Default filters: `match` and `filters`
+
+```typescript
+match: { isArchived: false },                                   // equality
+filters: [
+  { periodEnd: { inthepast: new Date().toISOString() } },        // operators
+  { status: { in: ['Active', 'In_Progress'] } },
+],
+```
+
+Both can be combined, and both are merged into every `executeQuery()` call. Use them for static
+filters; for input that changes (a search box, a toggle) pass conditions to `executeQuery()` or use
+`usePreQuery` (read its warning below first).
+
+### Sort priority
+
+Sign is direction (positive ascending, negative descending); absolute value is priority (`1` primary,
+`2` secondary, …):
+
+```typescript
+sort: { createdAt: -1, name: 2, status: -3 }  // newest first, then name A-Z, then status descending
+```
+
+### Alias naming
+
+| Pattern | Use | Example |
+|---------|-----|---------|
+| `{module}-list` | List pages | `users-list` |
+| `{module}-edit` | Edit pages/forms | `project-edit` |
+| `{module}-dialog` | Dialogs | `add-project-dialog` |
+| `{module}-combobox` | Lookup data | `role-combobox` |
+| `{module}-{context}` | Specific contexts | `user-roles-tab` |
+
+---
+
+## Hooks
+
+All from `@wayvo-ai/core/hooks`.
+
+### `useCurrentRowSync` — always for forms
+
+```typescript
+function EntityForm({ store }: { store: Store<Entity> }) {
+  const row = useCurrentRowSync(store);  // sync mode: no cursor jumping while typing
+  const isDirty = useIsStoreDirty(store);
+  const isPosting = useIsStorePosting(store);
+  if (!row) return null;
+  return (
+    <form>
+      <TextInput label="Name" store={store} attributeCode="name" required />
+      <Button disabled={isPosting || !isDirty}>Save</Button>
+    </form>
+  );
+}
+```
+
+`useCurrentRow` (async mode) makes the cursor jump in inputs; don't use it for form fields.
+
+**Store-backed vs controlled:** prefer `store={store}` + `attributeCode` — dirty state and field
+errors are derived automatically. Use controlled `value`/`onChange` only for custom logic (syncing two
+fields). To normalize on blur, pass `transformValue` to a store-backed TextInput/NumberInput/DatePicker
+(`transformValue={(v) => v?.trim().toLowerCase() ?? undefined}`).
+
+### `useDBRows` vs `useRows` — lists
+
+| Hook | Returns | Row type | Use when |
+|------|---------|----------|----------|
+| `useDBRows(store)` | `DBRow<T>[]` | all fields required (`T`), `_status` `'Q' \| 'U' \| 'D'`, always `_id` | Rows all come from the database (list pages, tables) — the default |
+| `useRows(store)` | `Row<T>[]` | `NewRow<T> \| DBRow<T>`; a `NewRow` is `Partial<T>`, `_status` `'N' \| 'I'`, may have only `_cid` | The store holds new/unsaved rows (editable grids) |
+
+With `useRows`, use optional chaining (`row.name?.toUpperCase()`) and `row._id ?? row._cid`.
+
+### `useRowValue` — table cells
+
+```typescript
+const status = useRowValue(store, rowId, 'status');
+```
+
+### `usePreQuery` — dynamic query input only
+
+> **Never scope a store with `usePreQuery` — scope it with `match` / `filters` in its config.**
+> `usePreQuery` registers its callback from a `useEffect`, so an `autoQuery: true` store's first
+> query goes out BEFORE it is registered, and `executeQuery({ refreshOrPagination: true })`
+> (`next()`, refresh-after-save) skips the callbacks entirely. `match` / `filters` are merged
+> inside `executeQuery` itself and reach every query. A store scoped only by `usePreQuery` loads —
+> and lets the page write — rows it was never meant to see. Keep `usePreQuery` for genuinely
+> dynamic input (a search box, a toggle), where missing the first query is harmless.
+
+```typescript
+usePreQuery(store, (query) => ({
+  ...query,
+  filters: [...(query.filters || []), { status: { is: statusFilter } }],
+}));
+```
+
+### Reference
+
+| Hook | Returns |
+|------|---------|
+| `useCurrentRowSync` / `useCurrentRow` | Current row (sync / async), `Row<T> \| undefined` |
+| `useCurrentRowId` | Current row id |
+| `useDBRows` / `useRows` | All rows (DB only / including new) |
+| `useRowIds` | Row ids |
+| `useRowAtId` | Row by id |
+| `useValue` / `useRowValue` | Field of the current / a specific row |
+| `useIsStoreLoading` / `useIsStorePosting` / `useIsStoreBusy` | Loading / saving / either |
+| `useIsStoreDirty` / `useIsRowDirty` | Unsaved changes in the store / a row |
+| `useStoreRowCount` | Total row count (`number \| undefined`) |
+| `useHasMoreRows` | More rows available |
+| `useSelectedRowIds` / `useSelectedRows` | Selection |
+| `useStoreSize`, `useStoreOffset`, `useFullSortState`, `useStoreError` | Page size, offset, sort, error |
+| `useStoreFieldErrors` / `useCellErrors(store, rowId, attr)` | Field errors |
+| `usePreQuery` | Modify outgoing queries (`void`) |
+
+---
+
+## Store Methods
+
+### Creating and editing
+
+**Initialize the store in the click handler BEFORE opening a dialog — never in a `useEffect`** (the
+dialog renders before the effect runs).
+
+Ids set in application code use `generateUUID()` (UUIDv7):
+`import { generateUUID } from '@wayvo-ai/core/common'`. Never import from `uuid`. DataSource `defaultValue: 'UUID'` also emits v7.
+
+```typescript
+const handleAdd = useCallback(() => {
+  store.createNew({ partialRecord: { id: generateUUID(), status: 'draft' } });
+  setIsDialogOpen(true);
+}, [store]);
+
+const handleEdit = useCallback((row: Entity) => {
+  store.setCurrentRow(row);  // or store.setCurrentRowId(row._id)
+  setIsDialogOpen(true);
+}, [store]);
+```
+
+### Updating values
+
+```typescript
+store.setValue('name', 'New Name');          // current row
+store.setValue('name', 'New Name', rowId);   // specific row
+store.updateRow(rowId, { name: 'New Name', status: 'active' });
+```
+
+### Saving
+
+```typescript
+await store.save();                                  // default "X rows saved" toast; returns success
+await store.save({ feedback: 'Entity saved' });      // custom message (preferred)
+await store.save({ feedback: 'NONE' });              // no toast
+```
+
+### Deleting
+
+`deleteRow` only marks the row; `save()` persists it (and runs the DataSource's `beforeDelete` hook,
+e.g. an ON DELETE RESTRICT check with a friendly `UserError`). In async handlers **await both**. For a
+row that may be new (never saved), guard the save with `store.isRowFromDB(rowId)`. Confirm with
+`confirmWithUser` (`@wayvo-ai/core/ui/components`); the same applies inside a `createActionsColumn`
+row action:
+
+```typescript
+import { confirmWithUser, createActionsColumn } from '@wayvo-ai/core/ui/components';
+import { Pencil, Trash2 } from 'lucide-react';
+
+createActionsColumn(
+  [
+    { label: 'Edit', icon: <Pencil className="size-4" />, onClick: ({ rowId, table }) => table.options.meta?.onEdit?.(rowId) },
+    {
+      label: 'Delete',
+      icon: <Trash2 className="size-4" />,
+      variant: 'destructive',
+      onClick: async ({ rowId }) => {
+        const confirmed = await confirmWithUser({ title: 'Delete Item', content: 'Are you sure you want to delete this item?' });
+        if (confirmed) {
+          await store.deleteRow(rowId);
+          await store.save({ feedback: 'Item deleted' });
+        }
+      },
+    },
+  ],
+  { size: 80, title: 'Actions' },
+);
+```
+
+### Querying
+
+```typescript
+await store.executeQuery();                                              // or autoQuery: true
+await store.executeQuery({ query: { match: { projectId } } });           // equality
+await store.executeQuery({ query: { filters: [{ status: { is: 'active' } }], sort: { name: 1 } } });
+await store.executeQuery({ force: true });                               // re-fetch even if unchanged
+await store.next();                                                      // next page
+await store.goToPage(2);
+```
+
+- `query.data` and `query.filter` are deprecated: use `match` and `filters`.
+- **The store deduplicates queries**: an unchanged query is skipped. Don't add guards like
+  `if (row?.id === id) return;` or a `useRef` of the last queried id; just call `executeQuery` in the
+  effect.
+- **One effect per store query.** Two `useEffect`s that each call `executeQuery` both run on mount;
+  merge their dependencies into one effect.
+
+**Side reads — `executeQuery({ handleResponse })`.** Passing `handleResponse` makes the read a SIDE
+read: the rows go to your callback and never into the store, and the store's own state is left
+alone — `previousQuery` (what `next()` / `sort()` / `refresh()` re-run), the visible page's offset,
+sort, stored filters, total count and loading flag. An identical side read that arrives while one is
+IN FLIGHT joins it: one request, and every caller's callback gets the rows. A finished side read is
+never reused, so a repeat goes to the server — call it from an event handler or a guarded effect,
+not from an effect whose dependencies change on every render. Pass `noClear: true` unless you mean
+to wipe the store's rows, and an `outcome` box when "failed" must not be read as "no rows".
+
+### Refreshing
+
+| Method | Re-fetches if query unchanged? | Use |
+|--------|-------------------------------|-----|
+| `executeQuery()` | No (cached) | Change filters, sort or page |
+| `executeQuery({ force: true })` | Yes | Force a fetch |
+| `refresh()` | Yes, always, with the current filters/sort/offset | Latest data for the current query |
+| `refreshRow(rowId)` | Yes | One row |
+
+Use `refresh()` only for a **different** store whose data changed behind it — e.g. deleting a role
+whose assignments the database cascade-deletes (`await rolesStore.save(...)`, then
+`assignmentsStore.refresh()`) — or to pick up changes from other users or processes.
+
+### Resetting
+
+```typescript
+store.resetStore();  // discard unsaved changes (also resets child stores)
+store.clearSync();   // clear all data
+```
+
+---
+
+## Parent-Child Stores
+
+For a parent row with owned children (header/lines, sequence/steps), link stores with `childStores`:
+
+```typescript
+const linesStore = useStore<ChildEntity>({
+  datasourceId: 'ChildEntity',
+  page: 'child-entity-edit',
+  alias: 'child-entity-lines',
+  autoQuery: false,
+  sort: { lineNo: 1 },
+  limit: 100,
+});
+
+const childStores = useMemo(
+  () => [{ store: linesStore, fieldMapping: { parentId: 'id' as const } }],  // child FK → parent field
+  [linesStore],
+);
+
+const store = useStore<ParentEntity>({ datasourceId: 'ParentEntity', page: 'parent-entity-page', alias: 'parent-entity-all', childStores });
+```
+
+`fieldMapping` drives both the child query filter and the FK fill on save. Automatically: parent save
+fills FKs then saves children; a current-row change re-queries children; `useIsStoreDirty(parent)`
+includes children; `parent.resetStore()` resets them; dirty children prompt before switching parent
+rows; child-only changes save the children without posting an unchanged parent.
+
+Rules: wrap `childStores` in `useMemo`; keep the child alias static; the child store has
+`autoQuery: false` and owns its `sort` / `limit`; return both stores from the hook and pass the child
+store into nested tabs — never create stores deep in the tree.
+
+---
+
+## Dialog Pattern
+
+```typescript
+'use client';
+
+import { Popup } from '@wayvo-ai/core/ui/components';
+import { useCurrentRowSync, useIsStoreDirty, useIsStorePosting } from '@wayvo-ai/core/hooks';
+import type { Store } from '@wayvo-ai/core/common';
+
+export function EntityDialog({ open, onOpenChange, store, editingRow }: Props) {
+  const row = useCurrentRowSync(store);
+  const isDirty = useIsStoreDirty(store);
+  const isPosting = useIsStorePosting(store);
+
+  const handleSave = async () => {
+    if (await store.save({ feedback: editingRow ? 'Entity updated' : 'Entity created' })) onOpenChange(false);
+  };
+  const handleClose = () => {
+    store.resetStore();  // discard unsaved changes
+    onOpenChange(false);
+  };
+
+  if (!open) return null;
+  return (
+    <Popup
+      title={editingRow ? 'Edit Entity' : 'Add Entity'}
+      onClose={handleClose}
+      fitContent
+      footer={
+        <>
+          <Button variant="outline" onClick={handleClose} disabled={isPosting}>Cancel</Button>
+          <Button onClick={handleSave} disabled={isPosting || !isDirty || !row}>Save</Button>
+        </>
+      }
+    >
+      {row && (
+        <div className="grid gap-4">
+          <TextInput label="Name" store={store} attributeCode="name" required />
+          <TextInput label="Description" store={store} attributeCode="description" />
+        </div>
+      )}
+    </Popup>
+  );
+}
+```
+
+The parent opens it with the `handleAdd` / `handleEdit` handlers above (store initialized first, then
+`setIsDialogOpen(true)`).
+
+---
+
+## Advanced Features
+
+### Auto-refresh (real-time)
+
+`autoRefresh: true` subscribes the store to same-tab changes (globalPubSub) and cross-tab/cross-user
+changes (SSE), and refreshes (debounced) when its DataSource changes. It skips the refresh while the
+store is dirty. Use it sparingly, only for data that needs live updates.
+
+### Invalidation on save
+
+```typescript
+invalidateOnSave: ['getOrderStats'],                             // query action names
+invalidateStoresOnSave: [
+  { datasourceId: 'OrderHistory', alias: 'order-history' },      // one store (preferred)
+  'OrderItems',                                                  // every store on the DataSource (sparingly)
+],
+```
+
+Target stores precisely with `{ datasourceId, alias }`: a bare DataSource name also refreshes detail
+stores when you meant only the list. The same applies to `useMutation`'s `invalidateStoresOnSuccess`.
+
+### Local filtering
+
+`filterLocally: true` filters client-side with no round-trips; use it only when the store holds the
+whole dataset (small static lookups with a `limit` that covers them).
+
+### Field-level validation
+
+```typescript
+store.setError({ attribute: 'email', rowId, errorMessage: 'Invalid email format', source: 'Controller' });
+store.clearError({ attribute: 'email', rowId, source: 'Controller' });
+store.hasErrors();
+store.getError('email', rowId);
+// reactive: useStoreFieldErrors(store), useCellErrors(store, rowId, 'email')
+```
+
+---
+
+## Anti-Patterns
+
+### Store methods during render are not reactive
+
+Store methods read the valtio state but **do not subscribe**: called during render, the component
+won't re-render when the data changes. Use the hook instead. In event handlers, effects and async
+functions the methods are fine.
+
+| Method (non-reactive) | Hook (reactive) |
+|-----------------------|-----------------|
+| `store.rows()`, `store.list()` | `useRows(store)` |
+| `store.dbList()` | `useDBRows(store)` |
+| `store.rowIds()` | `useRowIds(store)` |
+| `store.currentRow()` | `useCurrentRowSync(store)` / `useCurrentRow(store)` |
+| `store.currentRowId()` | `useCurrentRowId(store)` |
+| `store.isLoading()` / `isPosting()` / `isBusy()` | `useIsStoreLoading` / `useIsStorePosting` / `useIsStoreBusy` |
+| `store.isStoreDirty()` | `useIsStoreDirty(store)` |
+| `store.selectedRowIds()` / `selectedRows()` | `useSelectedRowIds` / `useSelectedRows` |
+| `store.hasMoreRows()` | `useHasMoreRows(store)` |
+| `store.getSize()` / `getOffset()` / `getSort()` | `useStoreSize` / `useStoreOffset` / `useFullSortState` |
+| `store.error()` | `useStoreError(store)` |
+
+**Acting while the list is loading.** Adding a row needs no guard: a row created with `createNew`
+while a query is pending (the first load, a refresh) survives that query and stays the current row.
+An action on an EXISTING row (a status change, a save) clicked while the list re-reads must not be
+dropped with `if (store.isBusy()) return`, and must not poll: wait with `store.whenIdle()`, then read
+the row from the store again.
+
+```typescript
+if (!(await store.whenIdle())) {
+  showError('The list is still loading. Try again in a moment.'); // false: timed out (15 s) or the store is gone
+  return;
+}
+const current = store.hasRow(id) ? store.row(id) : undefined;
+```
+
+### Summary of the rest (each explained above)
+
+- Don't initialize a dialog's store in a `useEffect`; do it in the click handler.
+- Don't `executeQuery()` / `refresh()` after `save()` on the same store.
+- Don't use `useCurrentRow` for form fields.
+- Don't create two stores with the same key and different configs — the second config is ignored.
+- Don't leave `deleteRow` un-awaited or un-saved.
+- Don't add manual query-dedup guards, or several effects that each query the same store.
+- Don't use the deprecated `query.data` / `query.filter`.
+
+## Performance
+
+Use `select` on lookup stores, `filterLocally` for small static datasets, a `limit` no larger than
+needed, a shared key instead of duplicate fetches, and `autoRefresh` only where live data matters.

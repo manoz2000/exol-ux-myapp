@@ -1,0 +1,195 @@
+# For smtp config, refer SMTPTransport.Options https://nodemailer.com/smtp/
+# TEMPLATE PLACEHOLDER: replace with the app's own id before the first boot (src/lib/common/app-id.ts).
+appId: 'changeMe'
+init:
+  admin:
+    email: 'sreeni@wayvo.ai'
+smtp:
+  from: '"Exol portal" <noreply-CHANGE_ME-notification@exol.com>'
+  host: 'smtp.sendgrid.net'
+  port: 587
+  secure: false # Port 587 upgrades to TLS using STARTTLS.
+  requireTLS: true
+  auth:
+    user: 'apikey'
+    # Password is supplied at runtime through SMTP_PASS.
+  connectionTimeout: 10000
+  greetingTimeout: 10000
+  socketTimeout: 10000
+  debug: false
+adminAlertEmails:
+  - 'support@wayvo.ai'
+features:
+  # Workflows (the Workflows menu, its pages and permissions, and the retry / schedule jobs). Set to false to turn
+  # them off; then also remove workflowPortal from src/components/sidebar/moduleIndex.ts, or its menu tab stays empty.
+  workflow: true
+  commandCenter:
+    enabled: true
+    dashboard:
+      enabled: true
+    complianceExport:
+      enabled: false
+    # Command Center as an MCP client (external MCP server tools, in-chat approval). Needs the two
+    # 20260927_* migrations applied first. Override with WAYVO_CC_MCP_SERVERS_ENABLED.
+    mcpServers:
+      enabled: true
+    # Domain schemas may name the database their tables are on (`cc_domain_schemas.database_name`): the read model's
+    # schemas name `datalake` (below). Override with WAYVO_CC_SECONDARY_SCHEMAS_ENABLED.
+    secondarySchemas:
+      enabled: true
+  # Durable functions (ServerConfig.durableFunctions, /admin/operations/durable-runs). Gates the durable migrations,
+  # the jobs and the actions; only a scheduler replica (RUN_SCHEDULER=true) executes runs. Override with
+  # WAYVO_DURABLE_ENABLED.
+  durable: true
+  # App-to-app messaging: the outbox and inbox tables, the publisher and purge jobs (RUN_SCHEDULER=true replicas), and
+  # the Pub/Sub test page at /admin/developer/pubsub-test. This app publishes and consumes no events yet. Override with
+  # WAYVO_MESSAGING_ENABLED.
+  messaging:
+    enabled: true
+  # Code-defined metrics registry (src/lib/server/metrics). Gates the wv_metrics boot sync, the
+  # metrics migrations, the metric pages and the Command Center runMetric tool.
+  metrics:
+    enabled: true
+  # MCP server — off by default in consumers; enable per deployment via WAYVO_MCP_ENABLED.
+  mcp:
+    enabled: true
+  # Admin SQL browser — off by default in consumers (the schema leaves it unset); on here for
+  # core's own reference app. Enable per-deployment via ENABLE_SQL_BROWSER (see config/env.yml).
+  sqlBrowser: true
+  # SCIM 2.0 provisioning (/api/scim/v2/**, Admin → Config → SCIM). Gates the routes, admin page,
+  # nav entry and the 20260915_scim.sql migration.
+  scim:
+    enabled: true
+  # External REST API + OpenAPI spec at /api/ext (Admin → Integrations → External API). Callers are
+  # OAuth machine clients (oauth.machineClients below). Override via WAYVO_EXTERNAL_API_ENABLED.
+  externalApi:
+    enabled: true
+  # Kill-switches / toggles — override via the matching env var (true/false).
+  productionEmails: false
+  dbLoggingDisabled: false
+  activityLoggingDisabled: false
+  aiAuditDisabled: false
+# General-purpose OAuth 2.1 authorization server (spec
+# docs/superpowers/specs/2026-09-24-oauth-authorization-server-design.md §9). Not MCP-specific —
+# `features.mcp.oauth` / `mcp.oauth.*` were removed; `isMcpOAuthEnabled` now composes
+# `features.mcp.enabled` with `oauth.enabled` below. Enabled here so core's own reference app keeps
+# OAuth on for local development. Toggle per deployment via WAYVO_OAUTH_ENABLED.
+oauth:
+  enabled: true
+  # First-party clients (native apps, other Wayvo apps) with fixed lifetimes — distinct from the
+  # third-party CIMD/DCR flow, which self-registers. Uncomment and adjust per deployment:
+  # clients:
+  #   - clientId: example-mobile-app
+  #     applicationType: native
+  #     redirectUris:
+  #       - examplemobileapp://auth/callback
+  #     browserSession: ephemeral
+  # Server-to-server clients (client_credentials, client_secret_basic or private_key_jwt) for the
+  # external API, each with its own machine user: Admin → Integrations → OAuth Clients → Server
+  # applications. Override via WAYVO_OAUTH_MACHINE_CLIENTS_ENABLED.
+  machineClients:
+    enabled: true
+
+# External API docs (Admin → Integrations → External API) and the OpenAPI spec's `info`. Setting
+# `description` replaces core's generated introduction (DEFAULT_DESCRIPTION in core's
+# external-api/openapi/build-spec), so re-read that text when upgrading core and carry over any
+# change to how auth, paging, filtering or errors behave.
+externalApi:
+  title: ExolUX API
+  description: |
+    REST access to this ExolUX app. Every resource and action below is generated from the app's own
+    definitions, so the documentation always matches what the server accepts.
+
+    ## Getting access
+
+    An ExolUX administrator registers your integration under Administration → Integrations → OAuth
+    Clients → Server applications, allows it the external API, and assigns roles to its machine user.
+    You receive a client id and a secret (shown once) or register a public key.
+
+    ## Authentication
+
+    Send an OAuth 2.0 access token in the `Authorization: Bearer` header. Tokens come from the
+    client-credentials grant at the token URL in this document's security scheme: authenticate with
+    HTTP Basic (your client id and secret) and send `grant_type=client_credentials`, `resource` (this
+    API's own URL, ending in `/api/ext`) and `scope=ext`; both `resource` and `scope` are required. A
+    token lasts 10 minutes by default and has no refresh token: request a new one when it expires.
+
+    Each call is checked against the roles of your integration's machine user: a resource it may not
+    read answers `403` with the `permission` it needs, and an expired or revoked token is `401`. Partner
+    and facility visibility follow the same rules as the app's screens.
+
+    ## Paging and sorting
+
+    Lists return `{ data, limit, offset, hasMore }`. Fetch the next page with `offset` increased by
+    `limit` while `hasMore` is true. Sort with `sort=-createdAt,name` (a leading `-` is descending) and
+    pick columns with `fields=id,name`.
+
+    ## Filtering
+
+    - Simple: `GET /v1/{resource}?filter[code][is]=OPEN&filter[amount][gte]=100` — conditions are ANDed.
+    - Rich: `POST /v1/{resource}/search` with `{ "filters": [ { "anyof": [ { "code": { "is": "OPEN" } }, { "code": { "sw": "PEND" } } ] } ] }`.
+      Each condition names one attribute and exactly one operator; `allof`, `anyof` and `noneof` nest.
+
+    ## Updates and deletes
+
+    On the resources that accept writes, every row comes with an `ETag`. Send it back in `If-Match` on
+    `PATCH` and `DELETE`: a missing header is `428`, and a row changed since you read it is `412` — read
+    it again and retry.
+
+    ## Errors and limits
+
+    Errors are `application/problem+json` (RFC 9457) with the HTTP status that applies: `400` invalid
+    request, `401` not authenticated, `403` not permitted (with the `permission` needed), `404` not
+    found, `405` operation not supported, `409` duplicate, `412`/`428` see above, `422` invalid action
+    parameters, `429` rate limited (wait `Retry-After` seconds).
+
+# preventDuplicateUserEmails: true = reject duplicates. Omitted or false = allow duplicate emails(default).
+
+# --- @wayvo-ai/core 1.4.x: required config fields (appUrl / rateLimits / dbCache) ---
+# Two databases (.cursor/rules/secondary-databases.mdc), each configured by separate properties from the environment,
+# because they differ per environment:
+#   - the app database (the primary): the app's own schema (DB_SEARCH_PATH) with core's `wv_*` / `cc_*` tables and the app's own.
+#     Migrations run here. DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD, DB_SSLMODE, DB_SEARCH_PATH. Core takes the
+#     primary as one URL, so scripts/database-url.mjs builds DATABASE_URL from them at every entry point.
+#   - `datalake`: Exol's Datalake, read-only, where the read model (`canonical_models`) lives. Every read-model
+#     DataSource, metric, summary action and Command Center schema names it (READ_MODEL_DATABASE). DATALAKE_DB_HOST,
+#     _PORT, _NAME, _USER, _PASSWORD, _SSLMODE, _SEARCH_PATH, mapped in config/env.yml.
+databases:
+  datalake:
+    port: 5432
+    poolMax: 10
+appUrl: 'http://localhost:3000'
+rateLimits:
+  sessionTtlSeconds: 43200
+  passwordReset: 3
+  signinUser: 5
+  signinIp: 20
+  magicLink: 3
+  refreshToken: 60
+  ssoCallback: 30
+  general: 1000
+  unauthPageApi: 50
+  unauthStatic: 200
+dbCache:
+  enabled: true
+  ttlSeconds: 21600
+  maxEntries: 200
+  keyPrefix: 'db_query'
+# Google Cloud in every environment, local dev included.
+storage:
+  # Command Center knowledge-base files and shared file routes on GCS. Core signs GCS URLs and the CSP
+  # allows https://storage.googleapis.com. Needs gcp.projectId (GOOGLE_CLOUD_PROJECT) and the bucket
+  # names (KB_BUCKET, S3_BUCKET): the deployment's ConfigMap, or .env locally (see env.example.txt).
+  provider: gcs
+  # No malware scanner writes GCS scan metadata, so the scan gate is off: uploads are served unscanned
+  # (boot logs a warning). Turning it on without a scanner leaves every upload stuck in "scanning".
+  guardDutyScanEnabled: false
+# Google Cloud's Application Load Balancer (Ingress or Gateway) appends "<client>, <load balancer>" to
+# X-Forwarded-For; the client IP for rate limits and the audit log is the second entry from the right.
+# Locally there is no proxy and the header is absent or single-entry, which reads the same as 0.
+# Override with WAYVO_TRUSTED_PROXY_HOPS if a different proxy sits in front.
+trustedProxyHops: 2
+db:
+  allowReadonlyFallback: true
+ai:
+  allowedEndpoints: https://us.openrouter.ai/api/v1

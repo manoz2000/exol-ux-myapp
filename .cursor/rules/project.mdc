@@ -1,0 +1,335 @@
+---
+description: project-specific rules — owned by this app, never overwritten by core's rule sync
+globs:
+alwaysApply: true
+---
+
+# Project rules
+
+<!-- This file belongs to this app. core's `sync-rules` creates it when missing and never touches it
+     again. Put this app's own conventions here; they win over the shared rules and skills, which
+     are synced from @wayvo-ai/core and overwritten on each core release. -->
+
+This repository is the ExolUX app template: the ExolUX Visibility app with its pages, read model code, Command
+Center domain and app migrations removed. The gotchas below were learned building Visibility (October and November
+2026, `@wayvo-ai/core` 2.0.x to 2.11) and the sample app of the walkthrough (`greenbox-software/exol-ux-sample`,
+core 2.18). A name in parentheses marked "Visibility" or "sample" is a file or DataSource in that repository, not in
+this one. Check core's source (`node_modules/@wayvo-ai/core/src`) before relying on one after a core upgrade.
+
+This file holds only what is specific to this template and to Exol (a schema per app, the Datalake, the tunnel, the
+app's own helpers) and the gotchas core's rules do not state. Since core 2.18.5 the shared rules cover the rest:
+`working-practices.mdc` (migrations, checks), `datasource-pattern.mdc` (the table behind a DataSource, filter
+operators, grouping), `page-pattern.mdc` (`PageLayoutTemplate` props, smart search), `navigation-pattern.mdc`,
+`permissions-pattern.mdc` (grants), `testing-pattern.mdc` and `command-center-pattern.mdc`. Read the rule for the
+area first; nothing here repeats it.
+
+The walkthrough that builds a first app step by step, each step a prompt for Claude Code:
+`docs/onboarding/Build your first ExolUX app.md`, led by the skill `.claude/skills/exol-ux-first-app/` (phase 1: a
+local database; phase 2: the shared `ux` database and a read-only page on the Datalake; phase 3: wayvo-rs, a
+model provider, a Command Center domain and the page assistant).
+
+## Starting a new app from this template
+
+Do these steps in this order, before the first `pnpm dev`.
+
+1. **Rename the package.** Change `name` and `description` in `package.json`. The new `name` switches on
+   `src/test/template-placeholder.test.ts`: while it is still `exol-ux-template` the test is skipped, and from then on
+   `pnpm test --run` fails with the `file:line` of every `changeMe` left in `src`, `config`, `migrations`, `scripts`,
+   `deploy`, `email-templates`, `.github`, `package.json`, `env.example.txt`, `Dockerfile` and `README.md`. Work through that list in steps 2 and 3.
+   The test matches whole lines, comments included: reword or delete a comment that names the placeholder (the header
+   of the grants migration, the `Dockerfile` build line) instead of leaving the word in it.
+2. **Set the app id.** `changeMe` is a placeholder, never a real id: replace it in `src/lib/common/app-id.ts`
+   (`APP_ID`, the permission area), `config/default.yml` (`appId`) and
+   `migrations/20261118_permission_grants_assistant.sql`. This must happen before the first boot: an applied migration
+   cannot be edited, and roles and grants are stored under the id. `src/test/app-id.test.ts` fails while the three
+   disagree.
+   The app refuses to boot, and `pnpm migrate` to run, while the id is still `changeMe` in any schema but `template`
+   (the template's own): `src/lib/server/init/migration-target.ts`. Once the package is renamed, `pnpm build` fails on
+   it too (`scripts/check-app-id.mjs`).
+3. **Name the rest.** The placeholder test lists these: `APP_NAME` / `APP_DESCRIPTION` in
+   `src/lib/common/ui-constants.ts`, the image name in the `Dockerfile` comment, and the schema in `DB_SEARCH_PATH`
+   in `env.example.txt` and `README.md`.
+4. **Change what no test catches:**
+   - the email `from` address in `config/default.yml` (`noreply-CHANGE_ME-notification@exol.com`): set it now;
+   - `init.admin.email` in `config/default.yml`: the email of the `admin` user the first boot creates. Set it to the
+     app owner's;
+   - the sidebar's team name (`name` in `src/components/sidebar/modules/appPortal.ts`) and the permission area's
+     `title` in `src/lib/common/permissions.ts`: both read `ExolUX`;
+   - the other uppercase `CHANGE_ME` values, all in `env.example.txt` (`APP_SECRET`, the GCP project, the bucket
+     names, the signing service account, the Okta issuer): they differ per deployment, so they STAY placeholders
+     in the example file. The real values go in `.env` and in the deployment's secrets;
+   - your own `.env` / `.env.local` (gitignored, so never scanned): a `DB_SEARCH_PATH` copied from the example still
+     names the `changeMe` schema;
+   - the Datalake: the `databases.datalake` block in `config/default.yml` is on, so the app refuses to boot
+     ("host is required when url is not set → at databases.datalake") until `DATALAKE_DB_HOST`, `DATALAKE_DB_NAME` and
+     `DATALAKE_DB_USER` are set in `.env`. Set the `DATALAKE_DB_*` values (`env.example.txt` lists them), or, while the
+     app does not read the Datalake, comment that block out and put it back when it does;
+   - `README.md`, `AGENTS.md` and the first paragraph of this file still describe the template. Rewrite them for the
+     app once it has pages of its own (the sample did so as its last step); until then leave them.
+5. **Add the deployment files when the app is ready to deploy.** The template ships none, so that a copy cannot be
+   deployed by accident: there is no `.github/workflows/build.yaml` (the call to the shared Docker-to-GKE pipeline)
+   and no `deploy/values-<env>.yaml` (the Helm values). Copy both from an existing ExolUX app
+   (`greenbox-software/exol-ux-appointments`) and set the app's own image and release name, namespace, service
+   account, host, database user and schema, secrets and Okta client id.
+6. **Create the schema before the first boot.** Nothing in the app or in core creates it: no migration runs
+   `CREATE SCHEMA` or `CREATE EXTENSION`. In the app's database (`ux` on the Exol AlloyDB, where each app has its own
+   schema), the database owner runs `CREATE SCHEMA <schema>`, gives the app's role (`DB_USER`) DDL rights in it, and
+   makes sure the `vector` extension exists (its types live in `public`, hence `DB_SEARCH_PATH=<schema>,public`).
+   Postgres skips a schema in the search path that does not exist, so a missing schema would send every table to
+   `public`. The same check stops that: boot and `pnpm migrate` fail, before any migration, unless the first schema
+   `DB_SEARCH_PATH` names is the one tables would be created in.
+   - **A local database** works the same way: a Postgres with pgvector (the sample used the Docker image
+     `pgvector/pgvector:pg17`), then by hand `CREATE SCHEMA <schema>` and `CREATE EXTENSION IF NOT EXISTS vector`.
+     In `.env`: the `DB_*` values, `DB_SEARCH_PATH=<schema>,public`, `DEV_TUNNEL=0`, `APP_SECRET`, and
+     `WAYVO_INIT_ADMIN_PASSWORD`. Never copy another checkout's `.env`: it may point at a shared database.
+   - **The first boot** on an empty database runs every migration and creates one user. Sign in with the user name
+     `admin` (not the email) and the password the environment variable `WAYVO_INIT_ADMIN_PASSWORD` held at that boot
+     (core maps it to the config key `init.admin.password`; never put it in `config/default.yml`; without it the
+     first boot stops). `GOOGLE_CLOUD_PROJECT` must be set too: boot refuses `storage.provider: gcs` without it.
+   - **A new schema is a first boot again**, whatever else the database holds: every migration runs into it, seed
+     rows included, `WAYVO_INIT_ADMIN_PASSWORD` must be set again, and users, grants given by hand and saved views
+     from the previous schema do not come along (the sample, moving from its local database to `ux`).
+   - **The QA databases through the tunnel:** `DB_HOST=127.0.0.1`, `DB_PORT=15432`, `DB_NAME=ux`; the Datalake on
+     `DATALAKE_DB_PORT=25432`, where the database is named `postgres` and the endpoint is a pooler that refuses
+     session settings (`DATALAKE_DB_SESSION_READ_ONLY=false`, no `DATALAKE_DB_SEARCH_PATH`). The tunnel ends at
+     `127.0.0.1`, which the server certificate does not name: `DB_SSLMODE=no-verify` and
+     `DATALAKE_DB_SSLMODE=no-verify`, in development only. `pnpm dev` opens the tunnel as it starts the app, which
+     also runs migrations; to create the schema first, open the same tunnel yourself (the `TUNNEL` constant in
+     `scripts/dev.mjs` has the instance and the forwards).
+
+After that:
+
+- **Where things go:** pages in `src/app/(secure)/(app)/`, nav entries in `src/components/sidebar/modules/appPortal.ts`
+  (a page not listed there fails `checkPageAccess`), permissions in `src/lib/common/permissions.ts`, actions in
+  `src/lib/server/actions/`, DataSources in `src/lib/server/ds/defs/`, metrics in `src/lib/server/metrics/`.
+  Helpers list pages share are in `src/app/(secure)/(app)/_shared/` (`use-list-bootstrap`, `use-keyed-query`, the
+  scrolling list layout).
+- **A DataSource is written by hand** (there is no generator): the row type in `src/lib/common/ds/types/<module>/`,
+  the definition in `src/lib/server/ds/defs/<module>/<Name>DS.ts`, the module's `index.ts` map, and that map spread
+  into `src/lib/server/ds/defs/index.ts`. Follow `datasource-pattern.mdc`.
+- **Navigation** is `src/components/sidebar/modules/appPortal.ts`; the shape, how a URL is composed, detail routes
+  and the landing page are in `navigation-pattern.mdc`.
+- **New permissions need a grants migration:** add them to `permissions.ts` with `defaultRoles`, then
+  `pnpm wayvo grants:new` (a dry run), `pnpm wayvo grants:new --write`, then `pnpm migrate`
+  (`permissions-pattern.mdc`, "Roles and grants": the file's name, the statement shape it reads back, the SQL that
+  lists a database's grants). `pnpm wayvo` is this app's wrapper (`scripts/wayvo.ts`): it builds `DATABASE_URL`
+  from the `DB_*` parts.
+- **The landing page** (`navigation-pattern.mdc`, "The landing page") is, in this template, the redirect in
+  `src/app/page.tsx`, `homeHref` in `src/app/(secure)/layout.tsx` and the `/home` page. The sample keeps the path in
+  one constant (`src/lib/common/landing.ts`) and pins it with a test.
+- **Natural-language search is on for every list** (`DEFAULT_ENABLE_NATURAL_LANGUAGE_SEARCH`, input mode `nl`, in
+  `src/app/(secure)/layout.tsx`). It needs an AI model provider (`OPENROUTER_API_KEY`, or the managed configuration
+  in core's AI Models admin page); how the search behaves is in `page-pattern.mdc` §6.
+- **The app database** holds core's `wv_*` / `cc_*` tables and the app's own, in the schema `DB_SEARCH_PATH` names.
+  Only core's migrations and the assistant grants are in `migrations/`. The named database `datalake` (Exol's Datalake,
+  read-only, `DATALAKE_DB_*` in `config/env.yml`) is still configured; drop it from `config/default.yml` and
+  `config/env.yml` if the app does not read it.
+- **Starting the dev server runs every pending migration** against the configured database (`SKIP_MIGRATIONS` covers
+  only a first install), and so does `pnpm migrate`. On a shared database, ask first.
+- **Command Center** ships as the shell only: no domain is seeded and no page has the page assistant. Create the
+  app's domain under Command Center → Settings → Domains, or seed it by migration (`command-center-pattern.mdc`,
+  and "The assistant" below for what is Exol's own).
+
+## Migrations
+
+The rules are core's: `working-practices.mdc` §3 (create a file with `pnpm exec tsx scripts/migrate add <name>`, the
+UTC date, a file that sorts before an applied one, draft the SQL before creating the file, never edit an applied
+file, no schema and no extension from a migration, seeds) and `datasource-pattern.mdc`, "The table behind a
+DataSource" (the columns an app table needs). What is this app's own:
+
+- **App tables carry no schema prefix** and land in the first schema `DB_SEARCH_PATH` names. They have no `app_id`
+  column: each ExolUX app has a schema of its own.
+- **Sample rows belong in a learning app.** A seed in a migration runs in every environment; when the data should
+  look current, take its dates from `CURRENT_DATE`.
+- `pnpm migrate` checks the target first (`src/lib/server/init/migration-target.ts`): no placeholder app id, and the
+  first schema of `DB_SEARCH_PATH` exists.
+- **To check a migration**, read the tables back with SQL (row counts, a few rows). On a local Docker database:
+  `docker exec <container> psql -U <user> -d <db> -c "SELECT count(*) FROM <schema>.<table>"`.
+- **Keep provisional business rules swappable without a rebuild:** an `IMMUTABLE` SQL function or a plain view that a
+  materialized view reads. A rule change is then `CREATE OR REPLACE` plus a refresh.
+- **Materialized views that refresh `CONCURRENTLY`** need a unique index.
+  - Refresh MVs that read each other in **one REPEATABLE READ transaction**, so they share a snapshot.
+  - Record a refresh failure **while still holding the advisory lock**, so it can't abort the next refresh.
+
+## Core gotchas
+
+**DataSources and queries**
+- Filter operators, `tableName` and `schema`, `excludeTime`, grouping, totals, distinct values and the one
+  free-text search attribute are in `datasource-pattern.mdc` ("The table behind a DataSource", "Querying").
+- **A read-only DataSource on the Datalake** (`secondary-databases.mdc`): `database: 'datalake'`, `readOnly: true`,
+  every attribute `insert: false, update: false`, and the access written out as `{ query, export }` when the page
+  exports (sample: `inventory/ItemMasterDS.ts`). With no `DATALAKE_DB_SEARCH_PATH` (the QA endpoint is a pooler),
+  each such DataSource names its `schema` (`canonical_models`).
+- **Date filter operators:**
+  - `onorafter` and `beforetime` compare exact instants.
+  - `before`, `after` and `onorbefore` truncate to a day.
+  - Relative operators (`today`, `thisweek`) are resolved on the server in the session time zone. **Weeks start
+    on Sunday.**
+- **In `groupBy` + `aggregate`**, `intoCode` may be any plain identifier, and grouped queries skip primary-key
+  ordering. **Side reads (`executeQuery({ handleResponse })`) include the store's sort, limit, preQuery callbacks
+  and smart-search filters**, so run aggregates on a store of their own.
+
+**Stores**
+- **`executeQuery` resolves normally when the server fails, and keeps the store's previous rows**, including rows for
+  another key. Pass an `outcome` box to learn whether *this* execution failed. `src/app/(secure)/(app)/_shared/hooks/use-keyed-query.ts`
+  wraps this.
+- **`store.refresh()` re-sends the previous query without re-running preQuery callbacks.** Stores are app-wide
+  singletons per (datasource, page, alias): they outlive the page, and so do their filters.
+
+**Smart search and saved views**
+- **Core applies a user's default saved view only if the store has no filters when the saved views load.** Add page
+  defaults *after* that (see `src/app/(secure)/(app)/_shared/hooks/use-list-bootstrap.ts`).
+- **Deactivating a saved view clears the filters without re-querying.** Natural-language search replaces non-sticky
+  chips.
+- **KPI or stat cards that filter a table should be faceted:** count with the table's own filters, without the cards'
+  own dimension (sample: `inbound/shipments/hooks/use-kpi-counts.ts`). `Sum` + `Count` of one column gives an
+  average that combines across groups.
+- **Opening a list pre-filtered from another page:** stores are app-wide singletons, so set the target list store's
+  smart-search filters, then navigate (Visibility: the appointment board's "Unbooked ASNs" card). The filters show as a chip
+  only in filter mode; a user who left the bar in natural-language mode sees the search box instead.
+  - When it must be a real link (a shareable URL, a page that never creates the target store), hand over a one-shot
+    hash param instead: the target reads it with `useURLStringState`, sets its filters in an effect declared BEFORE
+    `useListBootstrap` (so they replace the default chip and the user's default view), then sets the param back to
+    `''` so the remembered list URL carries the user's later filters, not the link (sample:
+    `inbound/shipments/hooks/use-list-link.ts`, `#show=…`; Visibility: Inventory View's `useItemLinkFilter`).
+- **Handing a date range to a list page:** smart search has no chip for `beforetime`, so send calendar days with
+  `onorafter` (first day) and `onorbefore` (last day). With a session zone the server turns each day into its midnight
+  in that zone (Visibility: the dashboard's `lib/date-range.ts`). Compute the days in the session's zone:
+  `useSessionTimeZone()` from `@wayvo-ai/core/headless/table` (the `core.timezone` profile option, else the
+  browser's).
+- **A store's config comes from whichever caller creates it first.** To reach another page's list store, export its
+  hook from one shared file and import it in both pages (Visibility: `inbound/_shared/hooks/`); never re-declare it
+  with the same key.
+- **`store.next()` appends** (load-more mode) and `useHasMoreRows` says when to stop; a later `refresh()` re-reads
+  from the first page.
+
+- **`text[]` columns need a `varchar[]` attribute:** core filters `TextArray` with `&& ARRAY[$1::varchar]`, and
+  Postgres has no `text[] && varchar[]` operator. Expose such a column as a calculated attribute with
+  `column: 'x.col::varchar[]'` (Visibility: `ItemMasterDS.wmsProfiles`), or build it as `varchar[]` in the view.
+- **Core writes the store's sort into the query object you pass to `executeQuery`.** Never share one query object
+  between two stores: the second inherits the first's sort and fails with "Attribute not found for key" (Visibility:
+  the item detail's substitutions and restrictions).
+- **A filter over a child table without denormalizing it:** a calculated `ARRAY(SELECT …)` TextArray attribute
+  with `select: false`, filtered with `hasany` / `hasall` (Visibility: `InboundDockAppointmentDS.partnerIds`).
+- **Bigint keys** (WMS `pk`s are 64-bit) don't fit a JavaScript number: expose them as `text` in the view.
+- **Smart-search filter objects keep unused operators as `undefined` keys** (`{ partnerId: { is: 'X', in: undefined } }`).
+  `JSON.stringify` hides them, so code that reads filters must count only defined keys (Visibility: `outbound/status-summary/lib/links.ts`).
+- **Core's sort adds no `NULLS LAST`**, and Postgres sorts NULLs first on a descending sort. To sort unknowns last,
+  sort on a calculated attribute such as `COALESCE(x.col, -1)` (Visibility: `OutboundShortageItemDS.qtyShortSort`).
+- **A filter bar without a table:** `TableFilters` from `@wayvo-ai/core/ui/page-layout`, bound to any store (saved views
+  included). Feed its `useStoreFilters` into side reads on other stores (Visibility: `outbound/status-summary/page-content.tsx`).
+- **A DataSource over a parameterised SQL function:** `preQuery2` runs for rows, counts, aggregates and exports, so it can
+  swap the view in the generated FROM (`schema."table" AS x`) for `fn($n) AS x` with the value pushed as the next
+  param. Match the FROM exactly and throw if it isn't there once (Visibility: `OutboundShortageItemDS`, order-type scoping).
+- **Peek, then edit, in one sheet** is in `page-pattern.mdc` ("`PageLayoutTemplate` props worth knowing"); the
+  worked example is the sample's `shipments/page-content.tsx` and `components/shipment-sheet.tsx`.
+- **A clock-dependent flag as a calculated attribute** (Visibility: `OutboundOrderDS.pastDue`, `… ship_by_at < now()`)
+  works as a KPI facet without a "_now" view.
+  - On a `date` column the flag compares with a day, and `CURRENT_DATE` is the DATABASE's day (UTC locally), not the
+    user's. Write the SQL with `CURRENT_DATE`, and in `preQuery2` replace it with a bound parameter holding today in
+    the session's zone (`getSessionTimeZone(session)` from `/server`, `calendarDateInZone` from `/common`). Leave a
+    statement without the marker untouched: Postgres refuses an unused parameter (sample: `inbound/past-due.ts`).
+- **A DataSource can have a composite primary key** (`primary: true` on each part): use it whenever the view is unique
+  only on a pair (an oLPN or shipment that carries two orders), or core's row ids collide.
+
+**Jobs and actions**
+- **Job schedules have six fields**, seconds first (`'0 * * * * *'`). A five-field cron never runs: the scheduler
+  just keeps retrying.
+- **The scheduler holds `hashJobName(job.name)`** on its own connection while the handler runs. A handler that needs
+  its own advisory lock must use a different key.
+- **`defineAction`'s `requires` takes one permission.** For "either of two", require `AUTHENTICATED` and check
+  with `authorize` in the handler (Visibility: `assertInboundViewAccess`).
+- **Don't await long work in an action handler** that checks out a second pooled connection while the route holds
+  one. Start it in the background and let the client poll (Visibility: `startInboundRefresh`).
+
+**Metrics**
+- **Function-form metrics** (`query: { fn }`) are the only ones that see the session, so a partner guard goes there.
+  Throw `MetricError` (a `UserError`) from them: core replaces any other error with a generic "execution" message.
+  Bind positional `$n` params yourself; core's `:name` binder is SQL-form only. `MetricQueryContext` is not exported.
+- **Row cap:** core slices at its cap and flags `truncated` only when it receives more rows. Fetch `maxRows + 1` for a
+  list, and refuse a trend whose bucket count exceeds the cap rather than dropping the latest buckets.
+- **Bars with several `y` columns stack by default.** Set `stacked: false` when the measures don't add up (median and
+  average), and don't offer a derived `bar` view for such a metric.
+- **`MetricWidget`** re-runs only on a new metric id, params, render or mode: put the read model's `refreshedAt` in its
+  `key`. A page-only layout is a render override (`{ type: 'custom', component, options }`, registered with
+  `configureMetrics`), so chat keeps the plain `stat`. Chart legends show column names, not `MetricColumn.label`.
+
+**UI**
+- **`useURLStringState`** keeps state in the URL hash and writes with `replaceState`, which fires no `hashchange`.
+  Setting a key back to its initial value removes it from the hash.
+- **`PageLayoutTemplate`:** the props are in `page-pattern.mdc` ("`PageLayoutTemplate` props worth knowing"). The
+  sample's worked examples:
+  - a read-only list whose sheet is a peek with Close as its only button (`hideAddButton`, `editReadOnlyReason`,
+    `hideSaveWhenReadOnly`): `inventory/items/page-content.tsx`;
+  - a lines table inside a detail page (`header={false}`, `embedded`, in a container with a definite height):
+    `detail/shipment-lines-table.tsx`;
+  - a deep link to one row (`#appt=…`) needs a sheet of the page's own, since the edit sheet's open state is the
+    template's (Visibility: `appointments/components/appointment-link-sheet.tsx`).
+- **Core's `Progress`** never passes `value` to the Radix root, so it reads as "indeterminate": pass `aria-valuenow`
+  / `aria-valuemin` / `aria-valuemax` yourself.
+- **`SelectTrigger`** has no `size` prop.
+- **A form the page owns** (a detail page): the `wayvo-ui-patterns` skill says who adds Save and how the fields
+  are disabled (`requires={P.<resource>.edit}` on each field and on Save; `FieldsDisabledProvider` for another
+  reason).
+- **A detail page** reads its one row with `useKeyedQuery` (`_shared/hooks/use-keyed-query.ts`; the reason is in
+  `multi-tab-detail-page-pattern.mdc`) and returns to the list with a plain link: the list store outlives its page,
+  filters included.
+
+## The assistant: wayvo-rs, models, a domain, the page assistant
+
+`command-center-pattern.mdc` is the rule: what must be running, who can use it, seeding a domain by migration,
+`pnpm wayvo cc:embed`, the page assistant, and what to read when a model call fails. Tools with their own chat UI
+are in `.claude/rules/command-center-tools.md`. What is this template's and Exol's own:
+
+- **wayvo-rs is vendored** (`wayvo-rs/`, `wayvo-rs/VENDORED.md`). `WAYVO_RS_EMBEDDED=1` makes `pnpm dev` build and
+  run it (`scripts/dev.mjs`; needs Rust) and pass `WAYVO_RS_URL` and `WAYVO_RS_TOKEN` to `next dev`. Set
+  `WAYVO_RS_TOKEN` in `.env`: otherwise `pnpm dev` makes up a new token at every start and `pnpm wayvo cc:embed`,
+  run from another terminal, is refused. Give each app on one machine its own `WAYVO_RS_PORT`. Through the tunnel
+  wayvo-rs also needs `WAYVO_RS_PG_TLS_PIN_SHA256`.
+- **This template's agent has memory on** (`(cc)/…/server/agents.ts`), so every Command Center and page-assistant
+  message needs wayvo-rs.
+- **The code configuration** is core's `configureOpenRouterModels` (`src/lib/server/init/server-config.ts`), with
+  `OPENROUTER_API_KEY`; a key tied to a region also needs `OPENROUTER_BASE_URL`. The sample runs on the managed
+  configuration; both are supported.
+- **`pnpm wayvo cc:embed`** goes through `scripts/wayvo.ts`, which builds `DATABASE_URL` and checks the target as
+  `pnpm migrate` does. It writes the `embedding` column of the `cc_*` rule and example rows in the app's schema:
+  on the shared database, say so and ask first. `--check` only counts.
+- **The agent prompt** (`(cc)/…/server/prompt.ts`) ships the Safety line the rule asks for: the queries only
+  read, the agent never changes data itself, and it runs a page action (a tool named `page_…`) when the page
+  offers one. Keep it so, in a domain's base prompt too: say the queries are read-only, not the agent.
+- **The agent requires the app's own `pageAssistant.use`** (`assistant.use` implies it; the template's assistant
+  grants migration grants both), beside core's `core.ccDomains.use`.
+- **The WAF in front of the deployed apps** (QA included) refuses a request body holding a semicolon followed by
+  "open <word>" or "declare <word>", and a page's summary, facts and suggestions are posted with every question:
+  keep such phrases out of them, and test the summaries for it.
+- The worked example is the sample: `migrations/20261201_cc_inbound_domain.sql`, its follow-up
+  `20261201_cc_inbound_domain_page_actions.sql` (a one-paragraph change to a seeded prompt), and
+  `inbound/shipments/lib/page-assistant.ts`.
+
+## Tests and tooling
+
+- **`@wayvo-ai/core/server` and `@wayvo-ai/core/ds` do not load under Vitest's `unit` project:**
+  `testing-pattern.mdc` has the mocks (a full factory for `/server`, never `importOriginal`; for a DataSource
+  definition `vi.mock('@wayvo-ai/core/ds', () => import('@wayvo-ai/core/common'))`, no copied stub). The sample's
+  definition tests are in `src/lib/server/ds/defs/inbound/__tests__/`.
+  - A browser test that imports a core barrel missing from `optimizeDeps.include` in `vitest.config.ts` can fail
+    with "Vite unexpectedly reloaded a test": add the barrel there.
+  - In browser tests, a mocked `useStore` must return **one stable instance**, as core does, or effects re-run on
+    every render.
+  - Use `vi.resetModules()` when module-level state (a "once per session" flag) matters.
+- **`src/test/transaction-control.test.ts` forbids raw `client.query('BEGIN' | 'COMMIT' | 'ROLLBACK')` outside
+  `__tests__/`**, so a test mock that issues them lives there.
+- **Component and hook tests are `*.browser.test.tsx`** and run in real Chromium. Run just one area with
+  `pnpm exec vitest --run --project browser <path>`.
+- **The pre-commit hook typechecks the whole working tree.** To commit part of the work, run
+  `git stash push --keep-index --include-untracked`, commit, then `git stash pop`.
+- **Lint:** Biome flags unused suppressions, and lint-staged runs eslint with `--max-warnings 0`.
+- **`pnpm build` rewrites `src/lib/app-info.js`** (`scripts/set-version.js` stamps the version with the build time).
+  Do not commit that change: `git checkout src/lib/app-info.js`.
+- **`pnpm check:unused` (knip) is noisy on a fresh app and exits with an error:** it lists the template's unused
+  dependencies, the `_shared` helpers the app does not use yet and the re-export shims. Read it for what your change
+  added; do not expect a clean exit.
+- **In zsh, quote globs** passed to tools (`grep --include='*.ts'`): an unquoted pattern with no match aborts the
+  command.
+- **`e2e/` and `playwright.config.ts`** are a stale template from another app, with no projects configured. Visual
+  checks so far were done by hand in a browser.

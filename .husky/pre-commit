@@ -1,0 +1,5 @@
+# @wayvo-ai/core must be the vendored tarball (pnpm core:vendor <version>), never a local link to a checkout of core
+# or a registry version: the Docker build installs it from vendor/ with no token.
+node -e "const fs = require('fs'); const v = require('./package.json').dependencies?.['@wayvo-ai/core'] ?? ''; const m = /^file:(vendor\/wayvo-ai-core-\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?\.tgz)$/.exec(v); if (!m || !fs.existsSync(m[1])) { console.error('@wayvo-ai/core is \"' + v + '\" in package.json. It must be the vendored tarball: run pnpm core:vendor <version> and commit vendor/ with package.json and pnpm-lock.yaml.'); process.exit(1); }"
+pnpm typecheck
+pnpm lint-staged

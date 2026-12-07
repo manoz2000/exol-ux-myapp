@@ -1,0 +1,68 @@
+packages:
+  - .
+catalog:
+  react: 19.3.0
+  react-dom: 19.2.6
+  '@types/react': 19.3.3
+overrides:
+  '@ai-sdk/react': 4.0.170
+  '@dnd-kit/core': 6.3.1
+  '@dnd-kit/sortable': 10.0.0
+  '@dnd-kit/utilities': 3.2.2
+  '@tanstack/react-table': 9.3.1
+  '@textea/json-viewer>react': 19.2.4
+  '@textea/json-viewer>react-dom': 19.2.4
+  '@types/react': 19.3.3
+  '@types/react-dom': 19.3.0
+  ai: 7.0.166
+  date-fns: 4.4.0
+  jotai: 3.1.0
+  prosemirror-gapcursor: 1.4.1
+  prosemirror-model: 1.25.13
+  prosemirror-state: 1.4.4
+  prosemirror-transform: 1.12.2
+  prosemirror-view: 1.44.1
+  react-archer>@types/react: 'catalog:'
+  react-archer>react: 'catalog:'
+  swr: 2.5.1
+  valtio: 2.3.2
+  zod: 4.6.7
+  dompurify: 3.4.13
+  markdown-it: 14.3.0
+  linkify-it: 5.0.2
+  undici: 7.29.0
+  mermaid: 11.16.1
+  vite: 8.3.0
+  esbuild: 0.28.1
+  tmp: 0.2.7
+  flatted: 3.4.2
+  defu: 6.1.7
+  preact: 10.29.7
+  mdast-util-to-hast: 13.2.1
+  '@xmldom/xmldom': 0.8.15
+  picomatch@2: ^2.3.2
+  minimatch@5: ^5.1.9
+  minimatch@9: ^9.0.7
+  brace-expansion@1: ^1.1.18
+  brace-expansion@2: ^2.1.4
+  brace-expansion@5: ^5.0.9
+  uuid@8: ^11.1.1
+  uuid@11: ^11.1.1
+  '@babel/core': ^7.29.6
+  qs: ^6.15.2
+  fast-xml-builder: ^1.1.7
+  postcss: ^8.5.23
+  underscore: ^1.13.8
+  rollup: ^4.59.0
+  nanoid@3: ^3.3.18
+  fast-uri@3: ^3.1.7
+  browserslist: ^4.28.9
+  '@humanfs/node': ^0.16.8
+confirmModulesPurge: false
+minimumReleaseAgeExclude:
+  - '@wayvo-ai/*'
+allowBuilds:
+  oracledb: false
+  esbuild: true
+  sharp: true
+  protobufjs: false

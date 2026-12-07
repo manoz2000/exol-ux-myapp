@@ -1,0 +1,250 @@
+---
+description: Multi-tab detail page design pattern
+globs: src/app/**/edit/**/*.tsx, src/app/**/detail/**/*.tsx
+alwaysApply: false
+---
+
+# Multi-Tab Detail Page Design Pattern
+
+A detail/edit page for ONE entity with one header and several tabs: one main store at page level,
+tab state in the URL, related data loaded by stores, loading handled by the page.
+
+> **Not this pattern:** if each tab is a list page of its own (its own store, filters and toolbar —
+> e.g. Connectors / Users / Groups), use `PageTabs`: see `page-pattern.mdc` → “Sibling Sections on One
+> Page”. It already does everything §4 asks for.
+
+## Component structure
+
+```
+page.tsx          creates the main store, queries it on route param change, handles
+                  loading/error/not-found, renders PageShell + DetailPage
+page-inner.tsx    receives store + row, adds context providers (if needed), renders DetailContent
+page-content.tsx  receives store + row, creates and queries related stores, owns the URL-synced
+                  tab state, renders the header, Tabs and each TabsContent
+tabs/*.tsx        receive store + row + derived data; may create their own stores; mutate via store
+```
+
+If this repo has `src/components/core/page/page-shell.tsx`, `page.tsx` imports `PageShell` from
+`@/components/core/page/page-shell` (the app wrapper) rather than `@wayvo-ai/core/ui/components`.
+See `page-pattern.mdc` → “Importing `PageShell`”.
+
+**Do not pass `noPadding` to `PageShell` here.** That flag is for children that bring their own
+chrome (`PageLayoutTemplate` / `PageLayout` on list and dashboard pages). A hand-rolled detail layout
+has none, so `noPadding` leaves content flush against the sidebar and viewport edge and clips the
+first character of left-aligned text.
+
+## 1. Main store
+
+Created once in `page.tsx` through a hook (`hooks/use-store.ts`); never recreated in children.
+
+```typescript
+export function useEntityStore() {
+  return useStore<Entity>({
+    datasourceId: 'Entity',
+    page: 'entity-page',
+    alias: 'entity-edit', // unique alias: avoids clashing with other stores of the same DataSource
+    limit: 1,             // single record
+    autoQuery: false,     // the page decides when to query
+  });
+}
+```
+
+Related stores that several components share may also be created at page level, each with its own
+alias (`useRelatedEntityStore('related-entity-alias')`).
+
+## 2. Querying and loading (page level)
+
+```typescript
+type Load = { id: string; status: 'loading' | 'done' | 'failed' };
+
+export default function Page({ params }: { params: Promise<{ id: string }> }) {
+  const store = useEntityStore();
+  const relatedStore = useRelatedEntityStore('related-entity-alias');
+  const { id } = use(params); // async route params
+  // The status of THIS id's own query (see the notes below the example).
+  const [load, setLoad] = useState<Load>({ id, status: 'loading' });
+
+  useEffect(() => {
+    let live = true;
+    const outcome = { failed: false };
+    setLoad({ id, status: 'loading' });
+    relatedStore.setSmartSearchFilters([]); // reset related stores when the entity changes
+    store.executeQuery({ query: { match: { entityId: id } }, force: true, outcome }).then(
+      () => live && setLoad({ id, status: outcome.failed ? 'failed' : 'done' }),
+      () => live && setLoad({ id, status: 'failed' }),
+    );
+    return () => {
+      live = false; // a superseded query never reports
+    };
+  }, [id, store, relatedStore]);
+
+  const status = load.id === id ? load.status : 'loading';
+  const current = useCurrentRow(store) as DBRow<Entity> | undefined;
+  const row = current?.entityId === id ? current : undefined; // never the previous id's row
+
+  const handleStatusChange = (newStatus: Status) => {
+    if (!row) return;
+    store.updateRow(row._id ?? row._cid ?? row.entityId, { status: newStatus });
+    store.save({ feedback: 'Status updated successfully.' });
+  };
+
+  return (
+    <PageShell title={`Entity: ${id}`} enableShareUrl>
+      {status === 'loading' ? (
+        <div className="flex h-full items-center justify-center">
+          <Loader2 className="size-10 animate-spin" />
+        </div>
+      ) : status === 'failed' ? (
+        <div className="flex h-full items-center justify-center">
+          <p className="text-destructive">Failed to load entity. Please try again.</p>
+        </div>
+      ) : !row ? (
+        <div className="flex h-full items-center justify-center"><p>Entity not found</p></div>
+      ) : (
+        <DetailPage entity={row} entityStore={store} onStatusChange={handleStatusChange} />
+      )}
+    </PageShell>
+  );
+}
+```
+
+- `force: true` re-queries even when data exists. React StrictMode runs the effect twice per mount
+  in development by design; the store reports a runaway loop only from the third query in a
+  sub-second burst, so the expected pair stays quiet.
+- **Gate on the status of this id's own query, not on what the store holds.** The store keeps its
+  previous rows while a new query is in flight and when one fails, and `executeQuery` resolves
+  normally when the server refuses: the failure is reported through the `outcome` box, not by a
+  rejection. So "the store has a row" does not mean "the row for this id", and a gate built on
+  `useIsStoreLoading` plus `row?.entityId !== id` spins for ever on an id that does not exist
+  (no row ever matches) or whose query failed. Loading, then failed, then not-found (the query
+  finished and returned no row for the id), then the page. An app that has many detail pages puts
+  the effect in one hook (`useKeyedQuery(store, id, query)` returning the status).
+- Tabs never handle the main entity's loading.
+
+## 3. Passing the store
+
+Pass both the store (`Store<Entity>`, for mutations) and the row (`DBRow<Entity>`, for reads) as
+props at every level — page → `DetailPage` → `DetailContent` → each tab:
+
+```typescript
+export function DetailPage({ entity, entityStore, onStatusChange }: {
+  entity: DBRow<Entity>;
+  entityStore: Store<Entity>;
+  onStatusChange: (newStatus: Status) => void;
+}) {
+  return (
+    <ContextProvider>
+      <DetailContent entity={entity} entityStore={entityStore} onStatusChange={onStatusChange} />
+    </ContextProvider>
+  );
+}
+```
+
+## 4. Tab state in the URL
+
+```typescript
+import { useURLStringState } from '@wayvo-ai/core/hooks';
+
+const TABS = ['details', 'schedule', 'documents'] as const;
+type DetailTab = (typeof TABS)[number];
+const isDetailTab = (value: string): value is DetailTab => (TABS as readonly string[]).includes(value);
+
+export function DetailContent({ ... }) {
+  const [activeTab, setActiveTab] = useURLStringState<DetailTab>('tab', 'details', isDetailTab, {
+    history: 'push',
+  });
+
+  return (
+    <Tabs
+      value={activeTab}
+      onValueChange={(value) => {
+        if (isDetailTab(value)) setActiveTab(value);
+      }}
+      className="flex flex-1 flex-col"
+    >
+      <TabsList>
+        <TabsTrigger value="details">Details</TabsTrigger>
+        <TabsTrigger value="schedule">Schedule</TabsTrigger>
+        <TabsTrigger value="documents">Documents</TabsTrigger>
+      </TabsList>
+      <TabsContent value="details" className="flex-1">
+        <DetailsTab entity={entity} entityStore={entityStore} />
+      </TabsContent>
+      {/* ... other tabs */}
+    </Tabs>
+  );
+}
+```
+
+- The tab lives in the URL **hash** (`#tab=details`), not the query string; the default tab is
+  written as no param. It survives refresh, and a `#tab=…` link opens on that tab.
+- **`history: 'push'` makes Back/Forward move between tabs.** The default `'replace'` (right for
+  search text and filters, which must not add an entry per keystroke) leaves nothing to go back to,
+  so Back leaves the page. Only a change made through the setter pushes; the hook cleaning an
+  invalid or default value out of the URL on load replaces, so leaving never costs an extra Back.
+- **`value={activeTab}`, never `defaultValue`.** `defaultValue` makes `Tabs` uncontrolled: it reads
+  the URL once and then ignores Back/Forward and an edited hash.
+- **Pass a validator.** Without one, `#tab=typo` becomes the active value, no `TabsContent` matches
+  and the panel is empty; with one, it falls back to the default. The type guard also narrows
+  `onValueChange`'s `string` to the tab union.
+
+### Rendering only the active tab
+
+For heavy tabs, render only the active one (`{activeTab === 'documents' && <TabsContent value="documents" forceMount>…</TabsContent>}`).
+This unmounts inactive tabs, so their local state resets on switch. Rendering every tab is fine for
+most pages.
+
+## 5. Tab data
+
+Tabs get related data from their own stores:
+
+- **A: created in page-content, queried when the entity loads, passed to one tab.**
+
+  ```typescript
+  const relatedStore = useRelatedEntityStore('related-schedule');
+  const relatedItems = useDBRows(relatedStore);
+  useEffect(() => {
+    if (entity.entityId) relatedStore.executeQuery({ query: { match: { entityId: entity.entityId } } });
+  }, [entity.entityId, relatedStore]);
+  // <ScheduleTab entity={entity} relatedItems={relatedItems} />
+  ```
+
+- **B: created in the component that needs it, queried on demand** (when a tab or combobox opens):
+
+  ```typescript
+  const userListStore = useUserListStore({ limit: 1000000, alias: 'user-list' });
+  useEffect(() => {
+    if (showCombobox) userListStore.executeQuery({ query: { filter: [{ role: { like: '%coordinator%' } }] } });
+  }, [userListStore, showCombobox]);
+  const users = useRows(userListStore);
+  ```
+
+- **C: created in page-content and shared by several tabs**: query it in `useEffect` on the
+  entity key, derive with `useMemo` over `useRows(sharedStore)`, pass the derived data to each tab.
+
+## 6. Mutations in tabs
+
+```typescript
+const rowId = entity._id ?? entity._cid ?? entity.entityId;
+const handleUpdate = () => {
+  entityStore.updateRow(rowId, { fieldName: newValue }); // UI updates immediately
+  entityStore.save({ feedback: 'Successfully updated.' }); // persists asynchronously
+};
+```
+
+- `updateRow(id, { … })` changes fields of a row; `setValue(field, value)` sets one field on the
+  current row. `save({ feedback })` persists and shows the message; the store updates the UI after
+  save. Handle errors in mutation handlers.
+- Warn about unsaved changes with `useIsStoreDirty(entityStore)`: disable Save while clean, and
+  add a `beforeunload` listener that calls `e.preventDefault()` while dirty.
+
+## 7. Checklist
+
+- [ ] Main store hook with `limit: 1`, `autoQuery: false` and a unique alias
+- [ ] `page.tsx` queries on route param change with `force: true` and an `outcome` box; gates on that query's status (loading, failed), then not-found when no row has the param's key
+- [ ] Store and row passed as props (typed `Store<Entity>` / `DBRow<Entity>`), never recreated
+- [ ] `useURLStringState('tab', default, isTab, { history: 'push' })` with a controlled `Tabs value`
+- [ ] Related stores in page-content, queried in `useEffect` once the entity is available; derived data passed to tabs
+- [ ] Mutations through `updateRow` + `save({ feedback })`, errors handled
+- [ ] Dirty tracking with `useIsStoreDirty` for an unsaved changes warning
+- [ ] No `noPadding` on `PageShell`

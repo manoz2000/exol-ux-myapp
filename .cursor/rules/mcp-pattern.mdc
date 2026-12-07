@@ -1,0 +1,139 @@
+---
+description: Opting a DataSource, action or metric into MCP — mcp blocks, groups, descriptions, exposure lifecycle
+globs: src/**/*.ts,src/**/*.tsx
+alwaysApply: false
+---
+
+# MCP pattern
+
+Spec: `docs/superpowers/specs/2026-09-21-mcp-server-design.md` (in core). Setup for this app:
+`docs/consumer-setup/mcp.md` (in core). This rule is "how do I opt something in" — the exposure
+model itself, and what the admin can and cannot change afterward.
+
+`features.mcp.enabled` gates the whole feature (off by default). With it off, `registerMcp` still
+validates every `mcp` block at boot — a bad block fails boot either way, exactly like `defineMetric`.
+
+## Groups
+
+A group is the unit an agent connects to (`/mcp/<group>`) and the unit a token is scoped to.
+Declare this app's own on `ServerConfig.mcp.groups`:
+
+```ts
+import { defineMcpGroup } from '@wayvo-ai/core/common';
+
+mcp: {
+  groups: [
+    defineMcpGroup({
+      id: 'sales',                      // ^[a-z][a-z0-9-]{1,39}$, no dots, may not start with `core-`
+      title: 'Sales',
+      description: 'Orders, invoices and customers. Amounts are in the order currency.',
+      requires: APP_PERMISSIONS.orders.view,       // optional permission (on top of core.mcp.use); omit for "any user who may use MCP"
+    }),
+  ],
+},
+```
+
+`description` becomes the MCP `instructions` string for that group's endpoint — write it for the
+agent, not for a human reading the source. Groups are declared in code only; **an admin can switch a
+group off at runtime (`/admin/integrations/mcp` → Groups tab), never on beyond what code declares.**
+
+## DataSources
+
+```ts
+export const OrdersDS: DataSource<Orders> = {
+  ...DefaultDataSource,
+  id: 'Orders',
+  mcp: {
+    groups: ['sales'],
+    operations: ['query'],          // default; writes are a second, explicit decision
+    description: 'Customer orders, one row per order. Use it for "how many orders", "orders for customer X".',
+    excludeAttributes: ['internalMargin'],
+  },
+  // …
+};
+```
+
+Absent `mcp` block ⇒ unreachable over MCP whatever the caller's permissions — MCP only ever *narrows*.
+`description` is **required** (boot fails without it, exactly like every attribute's own
+`description`). `excludeAttributes` is a **deny-list**, so a new column is exposed by default: add a
+containment test (`getAllowedAttributes` → the exact codes you expect) pinning the exposed set for
+every DataSource you opt in, the way core pins its own, or the next migration quietly widens the
+surface.
+
+Boot (`registerMcp`) also refuses: an unknown group id; an operation no `access` row grants;
+`update` / `delete` on a `readOnly` DataSource, one with `skipQueryForUpdate`, or one whose primary
+key or `updatedAt` attribute is excluded; `insert` where a mandatory attribute is neither
+insert-permitted nor server-populated. See `.cursor/rules/datasource-pattern.mdc` for attribute
+`description` conventions.
+
+## Actions
+
+```ts
+defineAction({
+  name: 'getPendingInvoices',
+  requires: APP_PERMISSIONS.invoices.view,
+  input: z.strictObject({ clientId: z.string(), asOf: z.string().optional() }),
+  output: z.object({ invoices: z.array(invoiceSchema) }),   // REQUIRED once mcp is set
+  handler: …,
+  mcp: {
+    groups: ['billing'],
+    description: '…',        // agent-facing, required, overridable per environment like DataSources
+    readOnly: true,           // false ⇒ hidden from read-only grants, runs on a writable client
+    destructive?: boolean,    // readOnly: false only; default true — the destructiveHint
+  },
+});
+```
+
+One MCP tool per action, named after the action (`^[a-zA-Z0-9_-]{1,64}$`, no collision with a
+generic tool name). `output` must be an object schema with nothing that could let an undeclared key
+through at any depth — no `z.looseObject` / `.passthrough()` / `.catchall(x)` (`x` not `z.never()`),
+no non-scalar `.default()` / `.catch()` (use `.prefault()`), no `.overwrite()` on a non-scalar, no
+required `z.unknown()` / `z.any()` key (mark it `.optional()`) — `registerMcp` fails boot naming the
+action on any of these. `readOnly: false` writes one `wv_mcp_write_log` row per call with no keys —
+an action's writes are attributed by user and window only, never by row.
+
+## Metrics
+
+```ts
+defineMetric({
+  id: 'open_pending_invoices',
+  // …
+  mcp: { groups: ['billing'] },
+});
+```
+
+Reachable through `list_metrics` / `run_metric` only when `features.metrics.enabled` is also on and
+the caller can run at least one reachable metric.
+
+## Descriptions: code vs admin
+
+The code `description` on a DataSource/action/metric's `mcp` block always ships and travels through
+DEV → UAT → PROD with the deploy. The admin page (`/admin/integrations/mcp` → Exposures tab) can layer a
+**per-target** `description_override` (and, for a DataSource, per-attribute overrides) on top,
+without a deploy — but it can never widen, add operations, or change groups; it can only reword or
+switch a link off. Effective description = admin override ?? code. There is no per-group override.
+
+Each override is at most 4000 characters, and an attribute override may only be ADDED or CHANGED
+for an attribute the DataSource exposes over MCP. When code later excludes an attribute that already
+had one, the stored key is kept (and never served) until the editor drops it on the next save — so
+excluding an attribute never makes the target unsavable.
+
+## After changing exposures: restart
+
+What code declares (groups, `mcp` blocks, their groups and descriptions) lives in the in-process MCP
+registry, built once at startup by `registerMcp`; nothing is written to the database for it. Adding,
+removing or editing an `mcp` block needs a restart before it is visible over MCP.
+
+The policy tables (`wv_mcp_groups`, `wv_mcp_targets`, `wv_mcp_exposures`) hold only administrators'
+decisions: a group or link switched off (or back on), a target's description override. With no
+decision a group is enabled unless its definition says `initiallyEnabled: false`, and a declared link
+is enabled. Decisions load at boot (a database error fails boot); a later failed refresh keeps the
+last loaded decisions rather than falling back to code defaults.
+
+## Never expose MCP policy
+
+Core's MCP policy actions (`listMcpPolicy`, `setMcpGroupEnabled`, `setMcpLinkEnabled`,
+`setMcpTargetOverride`, the `reset*` actions, `deleteOrphanMcpTarget`) and the `McpTokens` /
+`McpWriteLog` DataSources are never exposed over MCP, and this app must not wrap them in an action
+or DataSource of its own that is. An agent that could read or write its own policy could re-point
+its own access — a permanent containment rule, not an ordinary `excludeAttributes` decision.

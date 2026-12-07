@@ -1,0 +1,47 @@
+---
+description: Use named parameters for functions with more than 2 parameters
+globs: "**/*.ts"
+alwaysApply: false
+---
+
+# Named Parameters Pattern
+
+A function with 3 or more parameters takes one named-params object (destructured) instead of
+positional parameters: call sites read clearly, arguments can't be swapped silently, and adding or
+removing one is a safe refactor.
+
+```typescript
+// ❌ BAD - positional parameters; the call site is unclear
+async function processProject(
+  client: PgPoolClient,
+  projectId: string,
+  periodFrom: string,
+  periodTo: string,
+  warnings: string[],
+): Promise<Result> { /* ... */ }
+
+await processProject(client, id, from, to, warnings);
+
+// ✅ GOOD - named parameters
+export interface ProcessProjectParams {
+  client: PgPoolClient;
+  projectId: string;
+  periodFrom: string;
+  periodTo: string;
+  warnings: string[];
+}
+
+async function processProject({ client, projectId, periodFrom, periodTo, warnings }: ProcessProjectParams): Promise<Result> {
+  /* ... */
+}
+
+await processProject({ client, projectId: id, periodFrom: from, periodTo: to, warnings });
+```
+
+## When to apply
+
+- **Named params**: 3+ parameters.
+- **Positional**: 1–2 parameters (`getById(client, id)`).
+- **Export the params interface** of a public function so callers can use it.
+- **Server actions**: a new action with 3+ params uses an object `input` (`z.strictObject`), so its
+  handler is `(client, session, input)`; see `action-pattern.mdc`.

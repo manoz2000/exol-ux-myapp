@@ -1,0 +1,333 @@
+---
+description: How to work on any app built on @wayvo-ai/core — shared databases, migrations, checks, reviews, git, PR screenshots, upgrades and the core gotchas that bite every app
+globs:
+alwaysApply: true
+---
+
+# Working practices for apps built on `@wayvo-ai/core`
+
+Lessons every person and coding agent on a Wayvo app needs, whatever tool they use. Core ships
+this file and `pnpm sync` copies it into every app, so don't edit an app's copy: change it in core
+(`.cursor/consumer/rules/working-practices.mdc` and core's `.cursor/rules/` copy, kept identical).
+Put anything true for one app only in that app's `.cursor/rules/project.mdc`, which wins over this
+file.
+
+Patterns for pages, stores, DataSources and actions are in the other `.cursor/rules/*.mdc` files and
+the `wayvo-*` skills (`.cursor/skills/`, mirrored in `.claude/skills/`). This file covers working
+safely and the gotchas those don't.
+
+## 1. Before you start
+
+- Read the repo's own `AGENTS.md`, `.cursor/rules/` and `.cursor/skills/` first. Never carry a
+  convention from one repo to another without checking that repo's docs. Run commands with the
+  repo as the working directory.
+- Check the installed core version (`package.json`) before you assume a core API exists.
+  Consumers lag behind core, and an app's own docs can be ahead of what it has installed: core ships
+  its `src`, so confirm a config key or export in `node_modules/@wayvo-ai/core/src` before using it
+  (the strict config schema fails boot on an unknown key).
+- When a task spans repos, say which repo each step is in. Don't stage or commit in a repo the
+  user didn't name.
+- **Fixes to shared behavior go in core.** Edit core, publish it, then bump each app. Don't patch
+  around a core bug in one app or bend an app around a core limit; say that's what's needed.
+- For non-trivial work, give a short plan first: the tasks, the files each touches, and which can
+  run in parallel. Ask only about real decisions, one at a time, with the recommended option first.
+- When work runs in parallel (several agents or sessions), give each a disjoint set of files, and
+  one owner the shared registries, navigation, app header and root layout. Keep it to 2–4 at a time:
+  each runs its own dev server and tests, and ten at once froze a machine.
+
+## 2. Databases are shared: treat every write as everyone's
+
+- **Dev and QA databases are usually shared with the team and can hold real customer data.**
+  Before any write, check which database `.env` points at. Name the host and database only, never
+  print the URL. Host names can lie (a "dev" host has served a UAT database). Never point at
+  production.
+- **Every server start runs pending migrations**: `pnpm dev`, `pnpm start`, any prod-mode run, and
+  `pnpm migrate`. Before you start one, list the migrations that would run (for example the ones
+  your branch adds) and what they change, and get an OK. On a shared database, a migration
+  changes everyone's data. A checkout holding an unapproved migration must not start a server.
+- To run against a real-data database without side effects, set `SKIP_MIGRATIONS=true` and
+  `RUN_SCHEDULER=false` (and leave `worker` out of `WAYVO_SERVER_MODES`), or point `DATABASE_URL` at
+  a throwaway database.
+- Copying data into a shared database, destructive SQL and ad-hoc fixtures all need an explicit OK.
+  Clean up demo data you create for screenshots or tests.
+
+## 3. Migrations
+
+- **Create a migration in an app with `pnpm exec tsx scripts/migrate add <name>`.** The app's
+  `migrate` script is `tsx scripts/migrate run`, so `pnpm migrate add x` *runs* migrations instead.
+  The script names the file `<UTC date>_<name>.sql`: in an evening west of UTC that is already
+  tomorrow's date, so always let the script (and `grants:new`) name the file. A file named by hand
+  with the local date can sort before one already applied, and is then refused (below).
+- `migrate add` writes a file holding only a header comment, and the next server start or
+  `pnpm migrate` applies whatever the file holds at that moment and locks it. Draft the SQL first,
+  then create the file and fill it before anything starts.
+- **Never edit, append to, rename or re-date a migration once it exists on disk**, even while it's
+  uncommitted. A dev restart applies it and core locks it by checksum; add the next migration
+  instead. After a checksum mismatch, compare the md5 of candidate file contents with the checksum
+  in the error to recover what was applied.
+- The runner refuses a pending file that sorts before the newest applied one (in development it
+  only warns). Never type or change a file's date to reorder. Core's own files are exempt, and so
+  is a feature-gated file (`-- requires-feature: <name>` in its leading comment block: it runs when
+  the feature is first on, whatever its date). For any other file the escape hatch is
+  `-- allow-out-of-order: <reason>` in the leading comments, only after checking the file is safe
+  in both orders, or `WAYVO_ALLOW_OUT_OF_ORDER_MIGRATIONS=<file>` for one run.
+- Files run sorted by name, so two files of one day run in name order: a follow-up must sort after
+  the file it depends on (`x.sql` sorts before `x_more.sql`).
+- **A migration creates no schema and no extension.** Core's migrations create neither: the schema
+  the tables go into (the first one in the search path) and extensions such as `vector` are
+  created by whoever provisions the database, before the first start.
+- **Seed rows in a migration run in every environment**, production included. Seed only what every
+  environment needs, and make it safe to run again (`ON CONFLICT … DO NOTHING`). The column
+  definitions an app table needs are in `datasource-pattern.mdc` ("The table behind a DataSource").
+- Never copy another app's migrations into a new app; it has broken every new database of the
+  apps that did.
+- Try DDL in a rolled-back transaction first: `BEGIN; \i file.sql; ROLLBACK;`.
+- Permission grants in app migrations: grant only the app's own keys under the app id. A `core.*`
+  grant to a core role from an app migration does nothing. Give a grant the same
+  `-- requires-feature` gate as the migration that creates its role, or it's skipped forever. Check
+  role codes against a real database: `user_admin` vs `USER_ADMIN` compiled and granted nothing.
+  To give someone a core feature (Command Center, say), assign them the core role that holds its
+  `core.*` permission (`permissions-pattern.mdc`, "Roles and grants").
+- Open sessions see a role or grant change only when the authorization version is bumped. A
+  migration run and core's mutation service bump it; a raw SQL write anywhere else does not, so
+  don't write those tables outside a migration.
+- SQL `now()` is the transaction start time. A seed that inserts and then queries "as of now()" in
+  the same transaction sees nothing; use `clock_timestamp()`.
+- Rows written in one transaction share `created_at`, so sort timelines by `created_at, id`.
+- When one transaction writes many independent items, give each a savepoint, or one
+  database-raised refusal aborts them all.
+
+## 4. Running the app locally
+
+- Run one dev server per app, on its configured port, from the main checkout so its `.env` loads.
+  If the port is busy, stop whatever holds it (`lsof -nP -iTCP:<port> -sTCP:LISTEN`) rather than
+  letting Next fall back to the next port. `APP_URL` and SSO redirects expect the configured one.
+- Worktrees are a poor fit for running an app. They have no `.env`, `config/local.yml` or `certs/`,
+  they get a second `node_modules`, and their dev server collides with the main checkout's. If you
+  must use one, copy those files and run `next dev -p <other port>`.
+- **Restart the dev server after changes that don't hot-reload**: `init.ts`, job runners and
+  pipelines, API or MCP route blocks, and any change to the installed core package. DataSource
+  definitions and server actions need no restart: in development core registers both again each
+  time the app's `init()` runs (`initWayvoApp`, which apps call from the root layout and the
+  proxy), so reload the page. Restart when a change is not picked up.
+- `next build` and a running `next dev` can share a checkout on Next 16: the dev server writes to
+  `.next/dev`, and a build clears `.next/` but keeps that folder. On an app still on an older Next,
+  a build wipes the dev server's output: check the installed version before relying on this.
+- `AUTO_LOGIN_USER` in `.env` overrides every dev session. Check it before trusting "user X did
+  Y", and confirm the real actor in `wv_audit_events.actor_id`. Screens for external or limited
+  users can't be seen under auto-login, so plan test users up front.
+- Core's sign-in rate limit lives in the database (`wv_rate_limit_buckets`) and survives restarts.
+  Playwright retries or back-to-back suites trip it, so sign in once per role and reuse the state.
+- Agents' MCP clients keep the tool list they loaded at session start. Reconnect, or restart the
+  agent, after changing an MCP server or the agent's MCP configuration.
+
+## 5. Checks and tests
+
+- Between steps, run only fast checks (a typecheck of what you touched). Run the full gate once,
+  before you commit: `pnpm typecheck && pnpm format && pnpm lint:all && pnpm test --run`, and
+  `pnpm build` when the change touches config, routes or dependencies. Run the **whole** test
+  suite, not only the touched area; it's what catches stale test doubles. Run Playwright and other
+  multi-minute suites once at the end, in the background.
+- `pnpm lint` is Biome only. The React hooks rules (`rules-of-hooks`, `exhaustive-deps`) run in
+  ESLint, as `pnpm lint:react-hooks`; `pnpm lint:all` runs both. Prefer a ref or a real dependency
+  to a suppression comment.
+- Never call `npx tsc`; the repos use a pinned TypeScript 7 native setup behind `pnpm typecheck`.
+  `pnpm typecheck` may not cover `scripts/`; check those separately if you changed types they use.
+- **Live-SQL suites skip silently, or fail, on a shared database.** Run them on a throwaway Postgres
+  migrated like CI, and compare against the base branch before blaming your change. A `SKIPPED`
+  live suite is not a pass. A plain `pnpm test --run` with an app `.env` can create scratch
+  schemas on the shared database. Against a remote database, live suites may need
+  `--hookTimeout=240000`.
+- App browser and component tests (core ≥ 2.9.11): call `installTestI18n()` from
+  `@wayvo-ai/core/testing`, and alias `server-only` to `SERVER_ONLY_STUB` from
+  `@wayvo-ai/core/vitest`. Otherwise you get `[i18n] catalog "core.base" is not loaded`, which
+  shows only on CI or with `--silent=false`.
+- An app test that imports a page using core's server barrels must mock them. `@wayvo-ai/core/server`
+  and `@wayvo-ai/core/ds` import `server-only` and Next's server modules, so they can't load in
+  `tsx` scripts or plain Vitest; use `/cli` and `/common` there. Mock them with a full factory:
+  `importOriginal` would load the barrel and fail the same way (`testing-pattern.mdc`).
+- Playwright: don't wait for `networkidle`. App pages hold server-sent events open, so it never
+  fires. Wait for `load`, then for visible state (spinners gone, a row present), never for a fixed time.
+- A queued one-time mock survives `vi.clearAllMocks()`. `toHaveTextContent` is an exact match.
+- **Prove a fix with a mutation check**: revert it and watch the test fail. An isolation or "no
+  differences" check needs a positive control, or it passes on any failure. Mocked tests are no
+  evidence for SQL or HTTP behavior; run real Postgres or a loopback server.
+- A shell pipeline hides exit codes: `cmd | tail && git commit` commits even when `cmd` fails.
+- To rehearse CI locally, blank every `.env` key; dotenv never overrides a variable that's already
+  set, even to an empty value. The repo `.env` can leak `AUTO_LOGIN_USER`, `OIDC_*` and
+  `SKIP_MIGRATIONS` into test servers and child processes.
+
+## 6. Core gotchas in app code
+
+- **The React Compiler caches values read from mutable store state.** A callback like
+  `action.disabled(rowId)` that reads the store goes stale. Pass the hook value in instead
+  (`disabled(rowId, row)` with `row = useRowAtId(store, rowId)`). The same applies to a hook that
+  returns a closure reading a global, and to a mutable module-level `let` read in a handler; use a
+  `useRef`. Vitest doesn't run the compiler, so check these in the running app.
+- Singletons and registries shared across routes must live on `globalThis`, because Next loads
+  core separately per route. If something works in one dev process and fails in the next, look for
+  module state.
+- **No import cycles in client code.** Turbopack's production scope hoisting can run a module twice
+  when a cycle crosses merged chunks, which splits a React context: the provider fills one copy and
+  consumers read the other. Dev never shows it. Put mutually recursive components in one file, and
+  reproduce with `next build` and `next start`.
+- **UI primitives that size or focus surprisingly.** shadcn `ChartContainer` is `aspect-video`, so in a
+  fixed-height box pass `aspect-auto h-full w-full`. `react-resizable-panels` reads `defaultSize` once:
+  to change it after `useIsMobile()` settles, key the group. A popover opened from a Radix dropdown
+  item must wait for the dropdown's `onCloseAutoFocus`, or the closing menu steals focus.
+- Action names are global across core and the app; a duplicate fails boot. Prefix app action names
+  by feature.
+- Only an error's message reaches the client from `/api/action`, not its code. Return a refusal the
+  UI must branch on (for example "needs override") as data; don't throw it.
+- Stores are keyed by alias, DataSource and page only. Every hook sharing a store key must use the
+  same `select`, `match` and `sort`, or whichever mounts first fixes the columns.
+- `useURLStringState` keeps state in the URL hash (`/users#org=…`), not the query string.
+  `useQuery` ignores `staleTime` on remount (invalidate instead) and dedupes refetches within 100 ms.
+- `PageShell` defaults to `mustBeTabletOrDesktop`, which blocks every page below 1024×600. Pages
+  meant for phones pass `mustBeTabletOrDesktop={false}`. `PageShell` also sets the tab title from its
+  `title` prop, and anything rendered inside it can't call `useAppContext()`.
+- Sign out through core's `signOut` action. A plain link to `/login/out` doesn't end the session.
+- **When a user lacks a permission, show the control disabled with a reason; don't hide it.** Name
+  the missing permission by its catalog title in plain words. Use `addButtonDisabledReason` and
+  `editReadOnlyReason` on `PageLayoutTemplate`, and `disabledReason(rowId)` on a `TableAction`. A
+  disabled control takes no pointer events, so put the tooltip on a wrapper. The server stays the
+  real enforcement.
+- Prefer re-exporting a core page over copying it; a copy doesn't get core's fixes.
+- An app scaffolded by copying another app inherits that app's hard-coded host allowlist
+  (`src/proxy.ts`), and every page 404s. Derive allowed hosts from `APP_URL`.
+- Core ≥ 2.13.5 needs `'libpg-query'` in `serverExternalPackages`, plus
+  `./node_modules/libpg-query/wasm/**` and
+  `./node_modules/.pnpm/libpg-query@*/node_modules/libpg-query/wasm/**` in
+  `outputFileTracingIncludes['/**']`, or boot fails in `loadSqlParser` (this has reached
+  production). Any native or WASM dependency needs the same; run `next build` and a standalone or
+  Docker build after adding one.
+- Core ≥ 2.9.6: apps need `src/app/api/i18n/catalogs/route.ts`, and any page that mounts core
+  admin pages declares core's catalog ids in its sidebar entry, or those pages show message keys.
+- An app with its own login page must render `SecondFactorForm` from `@wayvo-ai/core/ui/auth`
+  before two-factor sign-in is turned on. A custom form that treats any non-error result as success
+  bounces users. Apps sharing a database need the same `WAYVO_SECOND_FACTOR_KEYS`.
+- A Tailwind grid with no `grid-cols-*` grows to its widest child; add `grid-cols-1`. A scroll area
+  inside a flex column needs `shrink-0` on its siblings.
+
+## 7. Upgrading core in an app
+
+- Try an unpublished core in the app first: in core, run `pnpm build && pnpm pack`; in the app,
+  run `pnpm add ../core/wayvo-ai-core-<version>.tgz`. Run the app's checks and click through it.
+  Restore `pnpm add @wayvo-ai/core@<version>` before you commit; the pre-commit hook requires an
+  exact version. Never `pnpm link` core.
+- After reinstalling a tarball with the same version, Turbopack can keep serving old chunks under
+  the same name. Check the served chunk's text, not its file name.
+- **After a major core bump, boot the app on a copy of its database.** Typecheck, tests and build
+  miss action-name clashes, role-grant problems and an invalid permission catalog. Then compare the
+  UI per role against `main`. The `wayvo-core-upgrade` skill has the full recipe.
+- Apps on different core majors can share a database during a rollout, but expect version-skew
+  noise in the logs (for example 1.x apps logging 2.x `authzChanged` messages). It clears once
+  every app on that database is upgraded.
+
+## 8. Independent review
+
+- Have every non-trivial change reviewed by a different agent or model, read-only, before you
+  report it done. Ask it to review the branch's diff against `main` for bugs, security issues,
+  missed edge cases and regressions, by severity with `file:line`. With the Codex CLI that is
+  `codex exec -s read-only "<prompt>" < /dev/null` (without the stdin redirect it hangs on
+  "Reading additional input from stdin").
+- Fix what's real, push back on the rest with reasons, and review the new diff. Stop when a round
+  finds nothing significant, or after three rounds (one for a one- or two-file fix). An
+  "exhaustive, include minor issues" prompt never converges; keep it to bugs and regressions.
+  Re-run the gate after fixes.
+- **Fix the whole class, not the named line.** For a concurrency or scope flaw, list every other
+  reader and writer of the same table and check each one; later rounds mostly find the same flaw on
+  a sibling path.
+- Bug classes that keep recurring:
+  - authorization enforced only in the UI or by a client flag (the server must enforce it, with a
+    test per scope branch);
+  - write-only secrets readable on the way back, credentials in base URLs, server-side request
+    forgery through user-configured URLs;
+  - long database transactions wrapping external or AI calls;
+  - `LIMIT`/`OFFSET` without a unique sort;
+  - retries that insert twice;
+  - UTC days vs the configured time zone;
+  - filters that mean different things on client and server;
+  - silent failures (an empty table on error, a send that reports success);
+  - leftovers from copy-pasted pages.
+- Anything that runs as someone else (scheduled workflows, shared boards, stored credentials, a
+  delete-and-recreate under the same id) must pin its owner; review keeps finding escalation holes
+  there.
+- Log an error once, at the boundary. Logging plain objects, or logging and then rethrowing, turns
+  one failure into several issues.
+
+## 9. Git, commits and pull requests
+
+- Stage only the files you changed, by name. Never run `git add -A`, `git add .` or `git add src/`:
+  the checkout may be shared with the user or other sessions.
+- Commit when the user asks, and push or open a PR only when asked. An agent never merges a PR or
+  deploys.
+- `gh pr merge --auto` merges at once when the branch has no required checks. Read
+  `gh pr checks` and merge only when it's green.
+- For a second GitHub account, pass credentials per command (`GH_TOKEN=… gh …` or a one-off
+  credential helper). Never switch the global `gh` account, and never print a token.
+- A PR can't be retargeted while its head has nothing beyond the new base, or while it's closed.
+  Reopening fires workflows against the base it has at that moment, so set the base first.
+- The final report covers what changed, the gate results (with any failures), each review round's
+  findings and what you did about them, and anything left open.
+
+## 10. Screenshots in pull requests
+
+- If a change is visible in the UI, the plan lists the pages and states to capture.
+- **Capture "before" first, before any edit**, or it's lost. Use Playwright on `main` into
+  `.pr-screenshots/before/`. Capture "after" into `.pr-screenshots/after/` after the last review
+  round, with the same data, viewport and file names, so the pairs line up. Use 1440×900, plus
+  390×844 and dark mode where relevant. Look at every pair yourself before reporting.
+- Keep `.pr-screenshots/` in `.gitignore`. Anyone with repo access sees PR images, so pick records
+  that aren't sensitive, or flag the shots that show real data.
+- **Images go on the repo's single orphan branch `pr_assets`, one folder per PR**: `<pr-slug>/…`,
+  images only, no code. Never create a branch per PR. Never delete `pr_assets` or files in it:
+  merged PRs link to them. `gh` can't upload attachments, which is why this branch exists. This
+  adds `.pr-screenshots/` as `<pr-slug>/` without touching your working branch or index, and creates
+  the branch if the repo doesn't have it yet:
+
+  ```bash
+  SLUG=<pr-slug>; DIR=.pr-screenshots
+  git fetch -q origin pr_assets 2>/dev/null || true
+  export GIT_INDEX_FILE="$(mktemp -d)/index"
+  PARENT=$(git rev-parse -q --verify origin/pr_assets || true)
+  if [ -n "$PARENT" ]; then git read-tree "$PARENT"; else git read-tree --empty; fi
+  find "$DIR" -type f \( -name '*.png' -o -name '*.jpg' \) | while read -r f; do
+    git update-index --add --cacheinfo "100644,$(git hash-object -w "$f"),$SLUG/${f#"$DIR"/}"
+  done
+  TREE=$(git write-tree)
+  if [ -n "$PARENT" ]; then COMMIT=$(echo "PR assets: $SLUG" | git commit-tree "$TREE" -p "$PARENT")
+  else COMMIT=$(echo "PR assets: $SLUG" | git commit-tree "$TREE"); fi
+  unset GIT_INDEX_FILE
+  [ -n "$COMMIT" ] && git push origin "${COMMIT}:refs/heads/pr_assets"
+  ```
+
+- In the PR description, add a Before | After table per page or state, linking each image as
+  `https://github.com/<owner>/<repo>/blob/pr_assets/<pr-slug>/<file>?raw=true`. The link works on
+  private repos for anyone with access.
+
+## 11. Deploying
+
+- Wayvo-hosted apps deploy only through the Deploy Portal (deploy.wayvo.ai). It runs the app's
+  `.github/workflows/wayvo-deploy.yml` to DEV and then promotes to UAT and PROD. There are no local
+  deploy scripts. Apps hosted elsewhere follow their own `AGENTS.md`.
+- A hot deploy swaps only app code. System libraries (Chromium, fonts) belong in the container
+  image, so check which image the service actually runs.
+- A green deploy job proves nothing; check that the new pods or tasks are running.
+- For a feature that spans repos, deploy the receiving side before turning on the sending side.
+  Otherwise whatever is sent before then is silently dropped.
+
+## 12. AI calls, and feedback tickets
+
+- Make no real LLM calls (evals, bake-offs, provider requests) without an explicit go. Unit tests
+  use `MockLanguageModelV4`. Cap `max_tokens` on any model runner; an uncapped one has burned a
+  whole balance on failed attempts.
+- Prompt rules must be explicit ("ALWAYS call X before Y"), or the model skips steps.
+- When a model call fails, the user sees a general message. The status and the provider's code are
+  in the server log and in the app database, `wv_ai_invocations.error` (with the provider's own
+  words only on the code configuration; under the managed one use Test on the AI Models page): read
+  it before changing code
+  (`command-center-pattern.mdc`, "When a model call fails").
+- Wayvo feedback tickets: if you have the Feedback MCP tools, grab a ticket before you work on it.
+  Never post a comment or change a status without the user confirming the exact text: customers
+  see both and may get an email.

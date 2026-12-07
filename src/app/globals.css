@@ -1,0 +1,629 @@
+/* Import Tailwind, component CSS and plugins. Every `@import` must precede the `@plugin` lines:
+ * Tailwind's own pipeline tolerates a late one, but Vite (the Vitest `browser` project) inlines
+ * imports before Tailwind runs and drops a misplaced one with a warning. */
+@import 'tailwindcss';
+@import '@wayvo-ai/core/styles/thinking.css';
+@plugin 'tailwindcss-animate';
+@plugin 'tailwind-scrollbar';
+
+@source "../../node_modules/streamdown/dist/index.js";
+
+/* Include @wayvo-ai/core pages and components for Tailwind CSS */
+@source "../../node_modules/@wayvo-ai/core/src/**/*.{ts,tsx}";
+/* @source "../../src*.{ts,tsx}"; */
+
+/* CSS @property for animated gradient border - must be defined before use */
+@property --border-angle {
+  inherits: false;
+  initial-value: 0deg;
+  syntax: '<angle>';
+}
+
+/* Custom dark mode variant */
+@custom-variant dark (&:is(.dark *));
+
+/* Font configuration */
+@theme {
+  /* Exol brand fonts: Funnel Sans (body) + Funnel Display (titles) */
+  --font-sans: var(--font-funnel-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono);
+  --font-title-light: var(--font-funnel-display), var(--font-funnel-sans), sans-serif;
+  --font-title-medium: var(--font-funnel-display), var(--font-funnel-sans), sans-serif;
+}
+
+/* Light theme variables
+ * Contains color definitions for:
+ * - Base colors (background, foreground)
+ * - Component colors (card, popover, primary, secondary)
+ * - State colors (muted, accent, destructive)
+ * - UI element colors (table, border, input)
+ * - Chart colors
+ * - Sidebar specific colors
+ */
+:root {
+  /* Base colors */
+  --background: hsl(0 0% 100%);
+  --foreground: hsl(240 10% 3.9%);
+
+  /* Component colors */
+  --card: hsl(0 0% 100%);
+  --card-foreground: hsl(240 10% 3.9%);
+  --popover: hsl(0 0% 100%);
+  --popover-foreground: hsl(240 10% 3.9%);
+  /* Exol brand: yellow accent on dark slate, dark text on yellow */
+  --primary: #fff200;
+  --primary-foreground: #33353f;
+  --primary-hover: #e6da00;
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+
+  /* State colors */
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.54 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --destructive-foreground: hsl(0 0% 98%);
+  --logo:#fff200;
+
+
+  /* UI element colors */
+  --table-header: hsl(0 0% 100%);
+  --table-header-accent: oklch(0.97 0 0);
+  --table-header-foreground: hsl(240 10% 3.9%);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: #fff200;
+  --tw-ring-color: #fff200;
+  --scrollbar-thumb: oklch(0 0 0 / 30%);
+
+  /* Chart colors */
+  --chart-1: hsl(12 76% 61%);
+  --chart-2: hsl(173 58% 39%);
+  --chart-3: hsl(197 37% 24%);
+  --chart-4: hsl(43 74% 66%);
+  --chart-5: hsl(27 87% 67%);
+  --chart-6: hsl(50 80% 55%);
+  --chart-7: hsl(270 40% 50%);
+  --chart-8: hsl(110 35% 45%);
+  --chart-9: hsl(24 80% 52%);
+  --chart-10: hsl(0 0% 40%);
+
+  --status-critical: #d63f38;
+  --status-high: #fe6e73;
+  --status-medium: #f89256;
+  --status-low: #dfb52c;
+  --status-positive: #69ae34;
+  --status-info: #08aad2;
+  /* Readable link color — separate from brand yellow primary */
+  --link: #067a96;
+  --link-hover: #055f75;
+  /* Text drawn in the primary color (`text-primary`) — yellow is unreadable on white */
+  --primary-text: var(--link);
+  /* Border radius */
+  --radius: 0.6rem;
+
+  /* Sidebar specific colors — Exol dark slate with yellow active state */
+  --sidebar: #33353f;
+  --sidebar-foreground: hsl(0, 0%, 100%);
+  --sidebar-primary: #fff200;
+  --sidebar-primary-foreground: #33353f;
+  --sidebar-accent: #44464f;
+  --sidebar-accent-foreground: hsl(0, 0%, 100%);
+  --sidebar-border: #25272e;
+  --sidebar-ring: #fff200;
+}
+
+/* Dark theme overrides
+ * Adjusts color variables for dark mode
+ * Following the same structure as light theme
+ */
+.dark {
+  /* Base colors — Exol slate canvas; lighter than neutral.950 so content
+   * doesn’t feel pitch-black against the #33353f sidebar. */
+  --background: #2a2c34;
+  --foreground: theme(colors.neutral.200);
+
+  /* Component colors */
+  --card: #33353f;
+  --card-foreground: hsl(0 0% 98%);
+  --popover: #33353f;
+  --popover-foreground: hsl(0 0% 98%);
+  --primary: #fff200;
+  --primary-foreground: #33353f;
+  --primary-hover: #e6da00;
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --logo:#fff200;
+
+  /* State colors */
+  --muted: #3a3c46;
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: #44464f;
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --destructive-foreground: hsl(0 0% 98%);
+
+  /* UI element colors — Exol slate table surfaces */
+  --table-header: #33353f;
+  --table-header-accent: #44464f;
+  --table-header-foreground: oklch(0.708 0 0);
+  --border: oklch(1 0 0 / 20%); /* was 35%: the lines competed with the content on the slate surfaces */
+  --input: oklch(1 0 0 / 15%);
+  --ring: #fff200;
+  --scrollbar-thumb: oklch(1 0 0 / 30%);
+
+  /* Chart colors */
+  --chart-1: hsl(12 76% 61%);
+  --chart-2: hsl(173 58% 39%);
+  --chart-3: hsl(197 37% 24%);
+  --chart-4: hsl(43 74% 66%);
+  --chart-5: hsl(27 87% 67%);
+  --chart-6: hsl(50 80% 55%);
+  --chart-7: hsl(270 40% 50%);
+  --chart-8: hsl(110 35% 45%);
+  --chart-9: hsl(24 80% 52%);
+  --chart-10: hsl(0 0% 40%);
+
+  --status-critical: #d63f38;
+  --status-high: #fe6e73;
+  --status-medium: #f89256;
+  --status-low: #dfb52c;
+  --status-positive: #69ae34;
+  --status-info: #08aad2;
+  --link: #3db8d9;
+  --link-hover: #5ec9e6;
+  /* Yellow reads well on the dark slate canvas */
+  --primary-text: var(--primary);
+
+  /* Sidebar specific colors — Exol dark slate with yellow active state */
+  --sidebar: #33353f;
+  --sidebar-foreground: hsl(0, 0%, 100%);
+  --sidebar-primary: #fff200;
+  --sidebar-primary-foreground: #33353f;
+  --sidebar-accent: #44464f;
+  --sidebar-accent-foreground: hsl(240 4.8% 95.9%);
+  --sidebar-border: #25272e;
+  --sidebar-ring: #fff200;
+}
+
+/* Theme variable mapping
+ * Maps CSS custom properties to their respective theme variables
+ * This allows for consistent usage throughout the application
+ */
+@theme inline {
+  /* Color mappings */
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-table-header: var(--table-header);
+  --color-table-header-accent: var(--table-header-accent);
+  --color-table-header-foreground: var(--table-header-foreground);
+  --color-border: var(--border);
+  --color-scrollbar-thumb: var(--scrollbar-thumb);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  /* Chart color mappings */
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-6: var(--chart-6);
+  --color-chart-7: var(--chart-7);
+  --color-chart-8: var(--chart-8);
+  --color-chart-9: var(--chart-9);
+  --color-chart-10: var(--chart-10);
+  
+  --color-status-critical: var(--status-critical);
+  --color-status-high: var(--status-high);
+  --color-status-medium: var(--status-medium);
+  --color-status-low: var(--status-low);
+  --color-status-positive: var(--status-positive);
+  --color-status-info: var(--status-info);
+  --color-link: var(--link);
+  --color-link-hover: var(--link-hover);
+
+  /* Border radius variations */
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  /* Sidebar specific mappings */
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+
+  --shadow-dark: 0 10px 15px -3px rgba(255, 255, 255, 0.1), 0 4px 6px -2px rgba(255, 255, 255, 0.05);
+
+  /* Animation definitions */
+  --animate-accordion-down: accordion-down 0.2s ease-out;
+  --animate-accordion-up: accordion-up 0.2s ease-out;
+
+  /* Accordion animation keyframes */
+  @keyframes accordion-down {
+    from {
+      height: 0;
+    }
+    to {
+      height: var(--radix-accordion-content-height);
+    }
+  }
+
+  @keyframes accordion-up {
+    from {
+      height: var(--radix-accordion-content-height);
+    }
+    to {
+      height: 0;
+    }
+  }
+
+  /* Animated gradient border animation */
+  --animate-border: border 4s linear infinite;
+}
+
+/*
+ * Governed analytics (src/app/(secure)/(exol)/reports/_analytics): one colour per kind of member, measure, dimension
+ * and filter, for chips, scope text, palette items and axis titles, and the charts' categorical palette of twelve (a
+ * series never takes a kind colour). Ported as they are from Wayvo's standalone app (app/styles/semantic.css). Static, so charts can read every token through var(); the dark-mode values sit in the `.dark [data-analytics]` block below.
+ */
+@theme static {
+  --color-measure: #0e7490;
+  --color-measure-ink: #164e63;
+  --color-measure-soft: #ecfeff;
+  --color-dimension: #db2777;
+  --color-dimension-ink: #831843;
+  --color-dimension-soft: #fce7f3;
+  --color-filter: #7c3aed;
+  --color-filter-ink: #4c1d95;
+  --color-filter-soft: #ede9fe;
+  /* Chart series: Exol teal and gold lead, then six hues ordered so neighbours stay apart for colour-blind readers; 9-12 are tints of 1-4. Dark mode has its own steps. */
+  --color-series-1: #0e8fb0;
+  --color-series-2: #e0a800;
+  --color-series-3: #1baf7a;
+  --color-series-4: #eb6834;
+  --color-series-5: #2a78d6;
+  --color-series-6: #e87ba4;
+  --color-series-7: #6250d6;
+  --color-series-8: #e34948;
+  --color-series-9: #7cc4d6;
+  --color-series-10: #efd27a;
+  --color-series-11: #86d3b5;
+  --color-series-12: #f4a98b;
+  --color-chart-single: #0e8fb0;
+  --color-grid: #e4e4e7;
+  --color-tick: #71717a;
+  --color-paper: #ffffff;
+}
+
+/*
+ * Governed analytics in dark mode. The analytics screens (ported from the standalone app) colour status with Tailwind's
+ * light shades (amber-50 fills, zinc-50 rows, amber-900 ink) and have no dark: variants. Inside an analytics page
+ * ([data-analytics], set by AnalyticsPage) dark mode redefines those shades: the 50/100 fills become translucent tints
+ * over the card (white for zinc and stone, the hue's 500 for colours), 200/300 borders take their dark twins (800/700),
+ * the 700–950 inks take their light twins (300–50), and zinc/stone 500/600 text lightens to 400/300. Coloured 400–600
+ * stay, so a solid fill under white text uses a 600 shade. The kind and chart tokens get dark values here too.
+ */
+.dark [data-analytics] {
+  --color-zinc-50: rgb(255 255 255 / 4%);
+  --color-zinc-100: rgb(255 255 255 / 7%);
+  --color-zinc-200: rgb(255 255 255 / 12%);
+  --color-zinc-300: rgb(255 255 255 / 20%);
+  --color-zinc-500: oklch(70.5% 0.015 286.067);
+  --color-zinc-600: oklch(87.1% 0.006 286.286);
+  --color-zinc-700: oklch(87.1% 0.006 286.286);
+  --color-zinc-800: oklch(92% 0.004 286.32);
+  --color-zinc-900: oklch(96.7% 0.001 286.375);
+  --color-zinc-950: oklch(98.5% 0 none);
+  --color-stone-50: rgb(255 255 255 / 4%);
+  --color-stone-100: rgb(255 255 255 / 7%);
+  --color-stone-200: rgb(255 255 255 / 12%);
+  --color-stone-300: rgb(255 255 255 / 20%);
+  --color-stone-500: oklch(70.9% 0.01 56.259);
+  --color-stone-600: oklch(86.9% 0.005 56.366);
+  --color-stone-700: oklch(86.9% 0.005 56.366);
+  --color-stone-800: oklch(92.3% 0.003 48.717);
+  --color-stone-900: oklch(97% 0.001 106.424);
+  --color-stone-950: oklch(98.5% 0.001 106.423);
+  --color-amber-50: color-mix(in oklab, oklch(76.9% 0.188 70.08) 14%, transparent);
+  --color-amber-100: color-mix(in oklab, oklch(76.9% 0.188 70.08) 22%, transparent);
+  --color-amber-200: oklch(47.3% 0.137 46.201);
+  --color-amber-300: oklch(55.5% 0.163 48.998);
+  --color-amber-700: oklch(87.9% 0.169 91.605);
+  --color-amber-800: oklch(92.4% 0.12 95.746);
+  --color-amber-900: oklch(96.2% 0.059 95.617);
+  --color-amber-950: oklch(98.7% 0.022 95.277);
+  --color-orange-50: color-mix(in oklab, oklch(70.5% 0.213 47.604) 14%, transparent);
+  --color-orange-100: color-mix(in oklab, oklch(70.5% 0.213 47.604) 22%, transparent);
+  --color-orange-200: oklch(47% 0.157 37.304);
+  --color-orange-300: oklch(55.3% 0.195 38.402);
+  --color-orange-700: oklch(83.7% 0.128 66.29);
+  --color-orange-800: oklch(90.1% 0.076 70.697);
+  --color-orange-900: oklch(95.4% 0.038 75.164);
+  --color-orange-950: oklch(98% 0.016 73.684);
+  --color-red-50: color-mix(in oklab, oklch(63.7% 0.237 25.331) 14%, transparent);
+  --color-red-100: color-mix(in oklab, oklch(63.7% 0.237 25.331) 22%, transparent);
+  --color-red-200: oklch(44.4% 0.177 26.899);
+  --color-red-300: oklch(50.5% 0.213 27.518);
+  --color-red-700: oklch(80.8% 0.114 19.571);
+  --color-red-800: oklch(88.5% 0.062 18.334);
+  --color-red-900: oklch(93.6% 0.032 17.717);
+  --color-red-950: oklch(97.1% 0.013 17.38);
+  --color-rose-50: color-mix(in oklab, oklch(64.5% 0.246 16.439) 14%, transparent);
+  --color-rose-100: color-mix(in oklab, oklch(64.5% 0.246 16.439) 22%, transparent);
+  --color-rose-200: oklch(45.5% 0.188 13.697);
+  --color-rose-300: oklch(51.4% 0.222 16.935);
+  --color-rose-700: oklch(81% 0.117 11.638);
+  --color-rose-800: oklch(89.2% 0.058 10.001);
+  --color-rose-900: oklch(94.1% 0.03 12.58);
+  --color-rose-950: oklch(96.9% 0.015 12.422);
+  --color-emerald-50: color-mix(in oklab, oklch(69.6% 0.17 162.48) 14%, transparent);
+  --color-emerald-100: color-mix(in oklab, oklch(69.6% 0.17 162.48) 22%, transparent);
+  --color-emerald-200: oklch(43.2% 0.095 166.913);
+  --color-emerald-300: oklch(50.8% 0.118 165.612);
+  --color-emerald-700: oklch(84.5% 0.143 164.978);
+  --color-emerald-800: oklch(90.5% 0.093 164.15);
+  --color-emerald-900: oklch(95% 0.052 163.051);
+  --color-emerald-950: oklch(97.9% 0.021 166.113);
+  --color-green-50: color-mix(in oklab, oklch(72.3% 0.219 149.579) 14%, transparent);
+  --color-green-100: color-mix(in oklab, oklch(72.3% 0.219 149.579) 22%, transparent);
+  --color-green-200: oklch(44.8% 0.119 151.328);
+  --color-green-300: oklch(52.7% 0.154 150.069);
+  --color-green-700: oklch(87.1% 0.15 154.449);
+  --color-green-800: oklch(92.5% 0.084 155.995);
+  --color-green-900: oklch(96.2% 0.044 156.743);
+  --color-green-950: oklch(98.2% 0.018 155.826);
+  --color-cyan-50: color-mix(in oklab, oklch(71.5% 0.143 215.221) 14%, transparent);
+  --color-cyan-100: color-mix(in oklab, oklch(71.5% 0.143 215.221) 22%, transparent);
+  --color-cyan-200: oklch(45% 0.085 224.283);
+  --color-cyan-300: oklch(52% 0.105 223.128);
+  --color-cyan-700: oklch(86.5% 0.127 207.078);
+  --color-cyan-800: oklch(91.7% 0.08 205.041);
+  --color-cyan-900: oklch(95.6% 0.045 203.388);
+  --color-cyan-950: oklch(98.4% 0.019 200.873);
+  --color-blue-50: color-mix(in oklab, oklch(62.3% 0.214 259.815) 14%, transparent);
+  --color-blue-100: color-mix(in oklab, oklch(62.3% 0.214 259.815) 22%, transparent);
+  --color-blue-200: oklch(42.4% 0.199 265.638);
+  --color-blue-300: oklch(48.8% 0.243 264.376);
+  --color-blue-700: oklch(80.9% 0.105 251.813);
+  --color-blue-800: oklch(88.2% 0.059 254.128);
+  --color-blue-900: oklch(93.2% 0.032 255.585);
+  --color-blue-950: oklch(97% 0.014 254.604);
+  --color-measure-ink: #a5f3fc;
+  --color-measure-soft: color-mix(in oklab, #06b6d4 18%, transparent);
+  --color-dimension-ink: #fbcfe8;
+  --color-dimension-soft: color-mix(in oklab, #ec4899 18%, transparent);
+  --color-filter-ink: #ddd6fe;
+  --color-filter-soft: color-mix(in oklab, #8b5cf6 20%, transparent);
+  --color-series-1: #1f9fc2;
+  --color-series-2: #ad8f00;
+  --color-series-3: #199e70;
+  --color-series-4: #d95926;
+  --color-series-5: #3987e5;
+  --color-series-6: #d55181;
+  --color-series-7: #9085e9;
+  --color-series-8: #e66767;
+  --color-series-9: #16708a;
+  --color-series-10: #7a6500;
+  --color-series-11: #126f4f;
+  --color-series-12: #993f1b;
+  --color-chart-single: #1f9fc2;
+  --color-grid: #3f3f46;
+  --color-tick: #a1a1aa;
+  --color-paper: #18181b;
+}
+/* The core destructive ink is too dark on the analytics cards and popovers; in dark mode its text takes red-300's value
+ * (written out, since the block above swaps red-300 itself). Fills keep the token. */
+.dark [data-analytics] .text-destructive,
+.dark [data-analytics] .hover\:text-destructive:hover {
+  color: oklch(80.8% 0.114 19.571);
+}
+
+
+/* Animated gradient border keyframes - must be outside @theme block */
+@keyframes border {
+  from {
+    --border-angle: 0deg;
+  }
+  to {
+    --border-angle: 360deg;
+  }
+}
+
+/* Animated gradient border utility class */
+@layer utilities {
+  .animate-border {
+    animation: border 4s linear infinite;
+  }
+}
+
+/* Base styles
+ * Apply default styles to all elements
+ */
+@layer base {
+  /* Every scrollbar's track is transparent. tailwind-scrollbar's classes read --scrollbar-track (and its thumb classes
+   * --tw-scrollbar-track); unset, the browser's grey track showed whenever a region gave no scrollbar-track-* class. A
+   * region with no scrollbar classes takes scrollbar-color from `:root *`, which outranks the plugin's own base reset
+   * (`* { scrollbar-color: initial }`, emitted after this) and still yields to any scrollbar utility. */
+  :root {
+    --scrollbar-track: transparent;
+    --tw-scrollbar-track: transparent;
+  }
+  * {
+    @apply border-border outline-ring/50;
+  }
+  :root,
+  :root * {
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  .scrollbar-hide {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
+  input::-webkit-outer-spin-button,
+  input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  /* Firefox */
+  input[type='number'] {
+    -moz-appearance: textfield;
+  }
+
+  /* Hide reveal/clear buttons in Edge and IE */
+  input[type="password"]::-ms-reveal,
+  input[type="password"]::-ms-clear {
+    display: none;
+  }
+
+  /* Hide Chrome autofill icon (new versions) */
+  input::-webkit-credentials-auto-fill-button {
+    visibility: hidden;
+    display: none;
+  }
+
+  /* React Flow pane background - adapts to light/dark mode */
+  .react-flow__pane {
+    background-color: hsl(var(--background)) !important;
+  }
+  
+  /* React Flow viewport background */
+  .react-flow {
+    background-color: hsl(var(--background));
+  }
+  
+  /* React Flow background pattern dots - visible in both light and dark mode */
+  .react-flow svg[data-id="rf__background"] circle {
+    fill: oklch(0.556 0 0 / 0.5) !important;
+  }
+  
+  .dark .react-flow svg[data-id="rf__background"] circle {
+    fill: oklch(1 0 0 / 0.4) !important;
+  }
+
+  /* Data tables — quieter headers (core defaults to font-semibold + bright foreground) */
+  .dark [data-slot='table-header'] {
+    @apply font-medium text-muted-foreground;
+  }
+}
+
+/* React Mentions (Template Textarea) Styles */
+.template-textarea-wrapper {
+  @apply rounded-md border border-input bg-transparent text-sm;
+}
+
+.template-textarea-wrapper:focus-within {
+  @apply ring-1 ring-ring;
+}
+
+/* Remove inner borders from react-mentions internal elements */
+.template-textarea-wrapper > div {
+  border: none !important;
+  min-height: inherit !important;
+}
+
+/* Highlighter div that shows formatted text */
+.template-textarea-wrapper > div > div:first-child {
+  min-height: inherit !important;
+}
+
+.template-textarea-wrapper textarea {
+  border: none !important;
+  outline: none !important;
+  color: transparent !important;
+  caret-color: #000 !important;
+  min-height: inherit !important;
+}
+
+.dark .template-textarea-wrapper textarea {
+  caret-color: #fff !important;
+}
+
+/* Make highlighter text visible (library uses transparent by default) */
+.template-textarea-wrapper > div > div:first-child,
+.template-textarea-wrapper > div > div:first-child * {
+  color: hsl(var(--foreground)) !important;
+}
+
+/* Disabled state - lighter styling for read-only display */
+.template-textarea-wrapper[data-disabled="true"] {
+  @apply border-border/50 bg-transparent;
+}
+
+.template-textarea-wrapper[data-disabled="true"]:focus-within {
+  @apply ring-0;
+}
+
+/* Ensure content is not truncated in disabled mode */
+.template-textarea-wrapper[data-disabled="true"] > div {
+  overflow: visible !important;
+}
+
+.template-textarea-wrapper[data-disabled="true"] > div > div:first-child {
+  overflow: visible !important;
+  white-space: pre-wrap !important;
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
+ * Exol-yellow sidebar active state.
+ * Core's sidebar marks the active item with `bg-sidebar-accent` (slate). Exol
+ * branding wants the active item to glow brand-yellow with dark text (the
+ * yellow-on-dark contrast rule). Hover keeps the subtle slate accent. Same vars
+ * in light + dark, so this is theme-safe.
+ * ────────────────────────────────────────────────────────────────────────── */
+[data-slot="sidebar-menu-button"][data-active="true"],
+[data-slot="sidebar-menu-sub-button"][data-active="true"] {
+  background-color: var(--sidebar-primary) !important;
+  color: var(--sidebar-primary-foreground) !important;
+}
+
+[data-slot="sidebar-menu-button"][data-active="true"] svg,
+[data-slot="sidebar-menu-sub-button"][data-active="true"] svg {
+  color: var(--sidebar-primary-foreground) !important;
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
+ * Primary as a text color.
+ * Brand yellow is fine as a fill (with dark `primary-foreground` text on it)
+ * but fails contrast as text on a white surface. Core and app code use
+ * `text-primary` for links and accents, so redirect those utilities to
+ * `--primary-text` (teal link color in light mode, yellow in dark). Unlayered
+ * on purpose so it wins over Tailwind's generated utilities.
+ * ────────────────────────────────────────────────────────────────────────── */
+.text-primary,
+.hover\:text-primary:hover {
+  color: var(--primary-text);
+}
+
+.hover\:text-primary\/80:hover {
+  color: color-mix(in oklab, var(--primary-text) 80%, transparent);
+}

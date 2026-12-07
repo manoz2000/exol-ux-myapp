@@ -1,0 +1,804 @@
+---
+description: Pattern for creating DataSource definitions
+globs: src/lib/server/ds/defs/**/*.ts
+alwaysApply: false
+---
+
+# DataSource Pattern
+
+DataSources define the schema and access control for database tables.
+
+## Directory Structure
+
+```
+src/lib/server/ds/defs/
+├── defaults.ts           # DefaultDataSource, DefaultAttribute, fullAccess / readOnlyAccess / accessSpec
+├── index.ts              # DataSources: spreads every module's map
+└── module/               # Group by module
+    ├── EntityDS.ts       # DataSource definition
+    └── index.ts          # ModuleDataSources map (id → definition)
+```
+
+## Basic DataSource Definition
+
+```typescript
+/* Copyright (c) 2024-present Wayvo Corp. */
+
+import type { DataSource } from '@wayvo-ai/core/common';
+import { accessSpec, DefaultAttribute, DefaultDataSource, WhoColumnDescriptions } from '@wayvo-ai/core/ds';
+import { APP_PERMISSIONS } from '@/lib/common/permissions';
+import type { Entity } from '@/lib/common/ds/types/module/Entity';
+import { PREFIX } from '@/lib/server/constants';
+
+export const EntityDataSource: DataSource<Entity> = {
+  ...DefaultDataSource,
+  id: 'Entity',
+  tableName: `${PREFIX}entity`,
+  description: 'One row per entity the module tracks. Written by users on the Entities page; scoped to this app.',
+  attributes: [
+    {
+      ...DefaultAttribute,
+      code: 'id', name: 'ID', type: 'Text', column: 'id', maxLength: 40,
+      primary: true,
+      defaultValue: 'UUID', // UUIDv7 via generateUUID()
+      optional: false,
+      description: 'Primary key, a UUIDv7 generated on insert.',
+    },
+    {
+      ...DefaultAttribute,
+      code: 'name', name: 'Name', type: 'Text', column: 'name', maxLength: 120,
+      optional: false, // optional: true is the default
+      description: 'Short name shown in lists and pickers.',
+    },
+    {
+      ...DefaultAttribute,
+      code: 'amount', name: 'Amount', type: 'Number', column: 'amount',
+      allowDecimals: true,
+      description: 'Amount in the account currency; decimals allowed.',
+    },
+    {
+      ...DefaultAttribute,
+      code: 'isActive', name: 'Is Active', type: 'Boolean', column: 'is_active',
+      optional: false,
+      description: 'true while the entity is in use; inactive rows are hidden from pickers.',
+    },
+    // Foreign key reference
+    {
+      ...DefaultAttribute,
+      code: 'userId', name: 'User ID', type: 'Text', column: 'user_id', maxLength: 40,
+      ref: 'Users', // the Users DataSource
+      refTableName: 'wv_users',
+      description: 'User name of the owner; references the Users DataSource.',
+    },
+    // Audit (WHO) columns: createdAt / updatedAt are type 'Date', createdBy / updatedBy 'Text' (maxLength 128)
+    {
+      ...DefaultAttribute,
+      code: 'createdAt', name: 'Created At', type: 'Date', column: 'created_at',
+      optional: false,
+      description: WhoColumnDescriptions.createdAt,
+    },
+    // ... createdBy, updatedAt, updatedBy the same way, each with WhoColumnDescriptions.<code>
+  ],
+  // One requirement per operation; an operation left out is refused.
+  access: accessSpec({
+    read: APP_PERMISSIONS.entities.view,
+    write: APP_PERMISSIONS.entities.manage,
+    export: APP_PERMISSIONS.entities.export,
+  }),
+};
+```
+
+## Descriptions
+
+Every DataSource and every attribute carries a `description`. It is the only explanation an AI
+agent (MCP `describe_datasource`) or an operator (`/api/ds/list`) gets for what a row and each value
+mean, so write it for them, not for the developer who can read the code:
+
+- **DataSource**: what one row represents, who writes it (users via a page, the system, an admin),
+  and how it is scoped (per app, per user, shared with core).
+- **Attribute**: what the value means plus its unit or format (milliseconds, UTC timestamp, ISO
+  date, cron expression, UUID); the allowed values and what each means when there is a status
+  vocabulary or `enumValues`; the shape of a JSON column; what a reference points at; where a
+  calculated or joined column comes from; who sets it and any consequence of changing it. Never
+  just repeat the label.
+- The standard audit columns use the shared strings: `description: WhoColumnDescriptions.createdAt`
+  (`createdBy`, `updatedAt`, `updatedBy`, and `appId` when the row is owned by the deploying app).
+  Import `WhoColumnDescriptions` from `@wayvo-ai/core/ds` alongside `DefaultAttribute`.
+
+In core, `src/lib/server/ds/defs/__tests__/ds-descriptions.test.ts` fails on any core DataSource or
+attribute without one. Consumers are expected to hold the same standard for their own DataSources.
+
+## Attribute Types
+
+| Type | Description | Additional Properties |
+|------|-------------|----------------------|
+| `Text` | String values | `maxLength`, `enumValues` |
+| `Number` | Numeric values | `allowDecimals`, `min`, `max` (a write outside the range is refused) |
+| `Date` | An instant (`timestamptz`); a calendar day (`date` column) with `excludeTime: true` | `excludeTime` |
+| `Boolean` | True/false | - |
+| `UUID` | A `uuid` column (a key or a reference to one) | - |
+| `TextArray` | A `varchar[]` column | - |
+| `JSON` | A `jsonb` column | - |
+
+`YN` and `TF` store `'Y'`/`'N'` and `'T'`/`'F'` in a text column. A nullable column comes back as
+`null`: type it `T | null` in the row type.
+
+## Default values (`defaultValue`)
+
+`defaultValue` is a string the server resolves on insert. It is applied only when the row carries
+no value for the attribute, except the identity keywords, which always win:
+
+| `defaultValue` | Value written |
+|---|---|
+| `'UUID'` | a UUIDv7 (`generateUUID()`); the usual primary key, on a `UUID` attribute (`uuid` column) or a `Text` one (`maxLength: 40`) |
+| `'ULID'` | a ULID |
+| `'CURRENT_TIMESTAMP'`, `'CURRENT_DATE'`, `'SYSDATE'` | now, as an ISO instant |
+| `'USER_NAME'`, `'USER_ID'` | the session user (always, whatever the client sent) |
+| `'APP_ID'`, `'APP_ID_OR_CORE'` | the app's id (always); also scopes every query to it, see "The app-ownership column" |
+| anything else | the literal, converted by the attribute's type: `'draft'` on a `Text`, `'0'` on a `Number`, `'true'` / `'false'` on a `Boolean`, JSON text on a `JSON` |
+
+The audit attributes need no `defaultValue`: core stamps `createdAt`, `createdBy`, `updatedAt` and
+`updatedBy` by their codes on every write.
+
+## The table behind a DataSource
+
+A migration creates the table (`working-practices.mdc` §3); the DataSource only describes it. The
+columns core's conventions expect, in SQL:
+
+```sql
+CREATE TABLE app_entity (
+  id          uuid          PRIMARY KEY DEFAULT gen_random_uuid(),
+  -- the table's own columns
+  created_at  timestamptz   NOT NULL DEFAULT now(),
+  created_by  varchar(128)  NOT NULL,
+  updated_at  timestamptz   NOT NULL DEFAULT now(),
+  updated_by  varchar(128)  NOT NULL
+);
+```
+
+- The SQL defaults serve only rows written in SQL (a seed): through the DataSource the id comes
+  from `defaultValue: 'UUID'` and the four audit values from core. `gen_random_uuid()` is built in
+  from Postgres 13; `uuidv7()` exists only from Postgres 18, so don't use it in a default.
+- `updated_at` is also the row's version: an update whose `updatedAt` no longer matches the
+  row's is refused (optimistic locking). Keep it `NOT NULL`.
+- `created_by` / `updated_by` hold the user name (`session.user.userName`).
+- **`app_id`** (`app_id varchar(128) NOT NULL`, attribute `appId` with `defaultValue: 'APP_ID'`,
+  `update: false`) belongs on a table whose rows several apps share in one schema: core then
+  filters every query by the running app's id. A table in a schema only this app uses needs none.
+- Write the table name bare, in the migration and in `tableName`: it lands in, and is read from,
+  the first schema of the search path. `tableName` is quoted as one identifier, so
+  `tableName: 'reporting.orders'` fails; name another schema with `schema: 'reporting'`.
+
+## Calculated / import-only attributes
+
+Excel import (`validateRecords`) rejects column titles that are not DataSource attributes. For values that are not stored on the table (import keys processed in `beforeInsert` / `afterInsert`), declare them with **no `column`** and **`calculated: true`** so they pass validation and are skipped on INSERT/UPDATE:
+
+```typescript
+{
+  ...DefaultAttribute,
+  code: 'importRoleCode',
+  name: 'Import Role Code',
+  type: 'Text',
+  calculated: true, // no DB column; allowed on import, skipped in DML
+},
+```
+
+Do not send arrays as extra import fields — serialize to a comma-separated string. Unknown titles still fail with "Invalid column titles".
+
+## Joined/Reference Attributes
+
+### `joins` array (preferred)
+
+Declare every join once in `joins`:
+
+```typescript
+export const ProjectDS: DataSource<Project> = {
+  ...DefaultDataSource,
+  id: 'Project',
+  tableName: 'projects',
+  // Define all joins in one place
+  joins: [
+    {
+      alias: 'cust',
+      tableName: 'customers',
+      joinType: 'INNER',
+      on: 'cust.customer_id = x.customer_id',
+    },
+    {
+      alias: 'custType',
+      tableName: 'customer_types',
+      joinType: 'LEFT',
+      on: 'custType.id = cust.type_id',
+      dependsOn: 'cust',  // Explicit dependency for nested joins
+    },
+    {
+      alias: 'pm',
+      tableName: 'users',
+      joinType: 'LEFT',
+      on: 'pm.user_name = x.project_manager',
+    },
+  ],
+  attributes: [
+    // Reference attribute - FK column in main table
+    {
+      ...DefaultAttribute,
+      code: 'customerId',
+      name: 'Customer Id',
+      type: 'Reference',
+      column: 'customer_id',  // FK column in main table
+      joinAlias: 'cust',      // Reference to join definition
+    },
+    // Calculated field from joined table
+    {
+      ...DefaultAttribute,
+      code: 'customerName',
+      name: 'Customer Name',
+      type: 'Text',
+      column: 'cust.customer_name',
+      joinAlias: 'cust',
+      calculated: true,  // MUST be calculated (read-only from joined table)
+    },
+    // Nested join Reference attribute
+    {
+      ...DefaultAttribute,
+      code: 'customerTypeId',
+      name: 'Customer Type Id',
+      type: 'Reference',
+      column: 'cust.type_id',  // FK column from joined table
+      joinAlias: 'custType',
+      calculated: true,  // MUST be calculated (column from joined table)
+    },
+    // Calculated field from nested join
+    {
+      ...DefaultAttribute,
+      code: 'customerTypeName',
+      name: 'Customer Type Name',
+      type: 'Text',
+      column: 'custType.name',
+      maxLength: 100,
+      optional: true,
+      joinAlias: 'custType',
+      calculated: true,
+    },
+  ],
+};
+```
+
+Rules:
+- A `column` with a dot (a joined table's column, e.g. `'cust.type_id'`) MUST be `calculated: true` (read-only).
+- A Reference whose column is on the main table is not calculated (insertable/updatable).
+- Point at a join with `joinAlias` (not `refAlias`); a nested join names its parent with `dependsOn`.
+
+### Attribute-based joins (old format)
+
+Still supported for simple joins:
+
+```typescript
+// 1. Change the FK field to Reference type
+{
+  ...DefaultAttribute,
+  code: 'customerId',
+  name: 'Customer Id',
+  type: 'Reference',
+  column: 'customer_id',
+  optional: false,
+  ref: { type: 'UUID' },
+  refAlias: 'cust',
+  refTableName: 'wk_customers',
+  refWhereClause: 'cust.customer_id = x.customer_id',
+  refEquiJoin: true,  // true for INNER JOIN, false for LEFT JOIN
+},
+
+// 2. Add calculated attribute for the joined field
+{
+  ...DefaultAttribute,
+  code: 'customerName',
+  name: 'Customer Name',
+  type: 'Text',
+  column: 'cust.customer_name',
+  maxLength: 240,
+  optional: true,
+  refAlias: 'cust',
+  calculated: true,
+},
+```
+
+The old format joins only to the main table (`x`); a nested join is an error that points to the
+`joins` array.
+
+## Calculated Attributes
+
+Use SQL-based calculations for derived fields. Set `calculated: true` and put the SQL expression in `column`:
+
+```typescript
+{
+  ...DefaultAttribute,
+  code: 'totalAmount',
+  name: 'Total Amount',
+  type: 'Number',
+  allowDecimals: true,
+  calculated: true,
+  column: 'quantity * unit_price',  // SQL expression goes in column
+},
+{
+  ...DefaultAttribute,
+  code: 'fullName',
+  name: 'Full Name',
+  type: 'Text',
+  calculated: true,
+  column: "CONCAT(first_name, ' ', last_name)",
+},
+{
+  ...DefaultAttribute,
+  code: 'daysSinceCreated',
+  name: 'Days Since Created',
+  type: 'Number',
+  calculated: true,
+  column: "EXTRACT(DAY FROM NOW() - created_at)",
+},
+```
+
+Calculated fields are read-only. The SQL runs in the database and uses column names (snake_case),
+not attribute codes.
+
+## Access (`access`)
+
+`access` maps each operation (`query`, `insert`, `update`, `delete`, `export`, `audit`) to a
+requirement: a permission (`definePermissions`, `.cursor/rules/permissions-pattern.mdc`) or
+`AUTHENTICATED`. An operation left out is refused for everyone; `PUBLIC` is a boot error. Role codes
+never appear (`roleCode` rows and `DefaultFullAccess` / `DefaultReadOnlyAccess` are gone;
+`pnpm wayvo codemod` converts them).
+
+**A new DataSource starts with its permissions.** Use the resource of the page it serves (`view`,
+`export`, `manage`; `.cursor/rules/page-pattern.mdc` §9) or, for data with no page of its own, add one
+to the app's tree with `defaultRoles`, then run `pnpm wayvo grants:new --write`.
+Reads need `view`, writes `manage`, export `export`. Never write `AUTHENTICATED` because the
+permission does not exist yet.
+
+```typescript
+import { AUTHENTICATED } from '@wayvo-ai/core/common';
+import { accessSpec, fullAccess, readOnlyAccess } from '@wayvo-ai/core/ds';
+
+// Everything (query, insert, update, delete, export — not audit) behind one permission
+access: fullAccess(APP_PERMISSIONS.entities.manage),
+
+// Query only: Export stays disabled for everyone
+access: readOnlyAccess(APP_PERMISSIONS.entities.view),
+
+// Read-only WITH export: write the two out (accessSpec always grants writes, so it cannot say this)
+access: { query: APP_PERMISSIONS.entities.view, export: APP_PERMISSIONS.entities.export },
+
+// The usual split: view / manage / export (audit only when stated)
+access: accessSpec({ read: APP_PERMISSIONS.entities.view, write: APP_PERMISSIONS.entities.manage, export: APP_PERMISSIONS.entities.export }),
+
+// Data every signed-in user reads (a lookup list): AUTHENTICATED, never a stand-in for a missing view
+access: accessSpec({ read: AUTHENTICATED, write: APP_PERMISSIONS.entityTypes.manage }),
+
+// Per operation, written out
+access: {
+  query: APP_PERMISSIONS.entities.view,
+  insert: APP_PERMISSIONS.entities.manage,
+  update: APP_PERMISSIONS.entities.manage,
+  audit: APP_PERMISSIONS.entities.view,
+  // no delete: refused
+},
+```
+
+`hasAccess(ds, session, accessType)` is a predicate (MCP discovery and `/api/ds/list` filter with
+it); `queryDataSource`, `postDataSource` and export enforce with `assertDataSourceAccess`, which
+throws `PermissionRequiredError` (HTTP 403, `code: 'PERMISSION_REQUIRED'`, `permission: <key>`).
+The DataSource's hooks and row filters still apply on top of the requirement.
+
+### One attribute's own permission (`requires`)
+
+An attribute can need a permission beyond the DataSource's `access`: one for both, or each apart.
+
+```typescript
+{ ...DefaultAttribute, code: 'salary', column: 'salary', type: 'Number',
+  requires: { read: HR_PERMISSIONS.salary.view, write: HR_PERMISSIONS.salary.manage } },
+{ ...DefaultAttribute, code: 'notes', column: 'notes', requires: HR_PERMISSIONS.notes.manage },
+```
+
+- **Without `read`** the server leaves the value out of every row it returns (`/api/ds` queries
+  and post echoes, prefetched snapshots, the export, MCP, workflow DataSource steps), and refuses a
+  query that names the attribute anywhere (select, filter at any depth, sort, group, aggregate,
+  tree, match) with `PermissionRequiredError`, so a filter cannot reveal it either. Its changes
+  are removed (in SQL) from the field-level `Audit` history that user reads.
+  `PageLayoutTemplate` drops the column and the smart search field.
+- **Without `write`** an insert that sets it or an update that changes it is refused. An update
+  that carries it unchanged keeps the stored value, and an update whose rows do not carry it
+  (a page that could not read it) leaves its column out of the UPDATE, as `_$select` does. A store-bound field on it disables itself with the reason.
+- Server code that queries for itself (hooks, the update pre-read, jobs) still sees every
+  attribute. A primary key and a DataSource with `skipQueryForUpdate` cannot have `requires`
+  (boot errors). A new route that returns DataSource rows calls `assertQueryReadable` and
+  `stripUnreadable` (`@wayvo-ai/core/server`). The audit log (`wv_audit_events`) keeps old and
+  new values and is readable only with `core.audit.view`.
+
+## Type Definition
+
+Create matching TypeScript type in `src/lib/common/ds/types/module/Entity.ts`:
+
+```typescript
+/* Copyright (c) 2024-present Wayvo Corp. */
+
+export interface Entity {
+  id: string;
+  name: string;
+  amount?: number;
+  createdAt: string;
+  isActive: boolean;
+  userId?: string;
+  createdBy: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+```
+
+## Hooks
+
+DataSources support lifecycle hooks for query modification, validation, and side effects.
+
+### Query Hooks
+
+```typescript
+export const EntityDataSource: DataSource<Entity> = {
+  ...DefaultDataSource,
+  // ... attributes and access ...
+
+  // Modify query object before execution
+  preQuery: async ({ query, session, client }) => {
+    // Own rows only, unless the caller holds manage
+    if (!authorize(session, APP_PERMISSIONS.entities.manage)) {
+      query.filters = [...(query.filters || []), { userId: { is: session.user.id } }];
+    }
+    return query;
+  },
+
+  // Advanced: Modify SQL query directly (use sparingly)
+  preQuery2: ({ query, sql, params, session, client }) => {
+    const planId = query.match?.planId;
+    if (planId) {
+      params.push(planId);
+      sql = sql.replace('WHERE', `WHERE plan_id = $${params.length} AND`);
+    }
+    return { sql, params };
+  },
+
+  // Post-process results (computed fields, filtering)
+  postQuery: async ({ query, rows, session, client }) =>
+    rows.map((row) => ({ ...row, displayName: `${row.firstName} ${row.lastName}` })),
+};
+```
+
+### Insert/Update/Delete Hooks
+
+Audit columns (`createdAt`/`createdBy`, `updatedAt`/`updatedBy`) are set by the framework. Every
+hook runs in the post's transaction.
+
+```typescript
+import { UserError } from '@wayvo-ai/core/common';
+
+export const EntityDataSource: DataSource<Entity> = {
+  ...DefaultDataSource,
+
+  beforeInsert: async ({ rows, session, client }) => {
+    for (const row of rows) {
+      if (!row.name?.trim()) throw new UserError('Name is required');
+      if (!row.status) row.status = 'draft'; // a default defaultValue cannot express
+    }
+    return { rows /*, skipDML: true to skip the INSERT (custom handling) */ };
+  },
+  afterInsert: async ({ rows, session, client }) => rows, // notifications, related records
+
+  beforeUpdate: async ({ rows, session, client }) => {
+    for (const row of rows) {
+      if (row.status === 'published' && !row.publishedAt) row.publishedAt = new Date().toISOString();
+    }
+    return { rows };
+  },
+  afterUpdate: async ({ rows, session, client }) => rows,
+
+  beforeDelete: async ({ rows, previousRows, session, client }) => {
+    // `rows` are AS POSTED (only the key is trustworthy); `previousRows` are the database rows,
+    // same order: decide from those.
+    for (const row of previousRows ?? []) {
+      if (row.isProtected) throw new UserError('Cannot delete protected records');
+    }
+    return rows;
+  },
+  afterDelete: async ({ rows, session, client }) => rows, // cleanup, cascades (below)
+
+  validateOne: async ({ row, session, client }) => row, // single-row validation
+};
+```
+
+### Hook Reference
+
+| Hook | When | Returns |
+|------|------|---------|
+| `preQuery` | Before query execution | Modified `Query<T>` |
+| `preQuery2` | After preQuery, before SQL execution | `{ sql, params }` |
+| `postQuery` | After query results | Modified `DBRow<T>[]` |
+| `beforeExport` | `/api/export-ds` only: after `preQuery`/`preQuery2`/`maxExportRows`, before the first row is read | `void` — throw to refuse the export |
+| `beforeInsert` | Before insert | `{ rows, skipDML? }` |
+| `afterInsert` | After insert | `DBRow<T>[]` |
+| `beforeUpdate` | Before update | `{ rows, skipDML? }` |
+| `afterUpdate` | After update | `DBRow<T>[]` |
+| `beforeDelete` | Before delete; gets `previousRows` (the database rows) beside the posted `rows` | `DBRow<T>[]` |
+| `afterDelete` | After delete | `DBRow<T>[]` |
+| `validateOne` | Row validation | `Row<T>` |
+
+### Export (`/api/export-ds`)
+
+- **Dates.** A `type: 'Date'` column exports as ISO-8601 UTC (`2026-09-28T10:15:30Z`; a SQL `date`
+  or `timestamp` with neither flag is read as UTC). On a SQL `date` or `timestamp` column,
+  `excludeTime` exports the stored date (`2026-09-28`) and `excludeTZ` the stored wall clock
+  (`2026-09-28 10:15:30`), taken from the text Postgres sends, so neither the server's nor the
+  database session's time zone can shift them. On a `timestamptz` column the two flags format the
+  instant in the server (process) zone, as the grid shows it; a flagged `Date` a `postQuery` builds
+  is likewise formatted in the process zone. A `timeZone` (IANA) in the export request — the `exportTimeZone` prop on `StoreExportDropdown` —
+  adds a `<column> (<zone>)` local-time column beside each full timestamp.
+- **`maxExportRows: 50_000`** refuses (400, "Narrow the filters…") an export that would read more
+  rows, counted before streaming, so the user gets the message instead of a truncated file. The
+  streamed query is also bounded at the cap. The cap counts database rows: keep `postQuery`
+  one-in-one-out on a capped DataSource, or the file can be longer than the cap.
+- **`beforeExport({ query, session, client, format, columns, rowCount, requestState })`** runs
+  before the first row is read. Throw a `UserError` to refuse; return to let the export start. Use
+  it for an export-only permission or to record the export. `requestState` is the same `Map` the
+  export passed to `preQuery`, so a value `preQuery` resolved (key it with a private `Symbol`) is
+  available here without resolving it again:
+
+```typescript
+const SCOPE = Symbol('scope');
+
+export const OrdersDS: DataSource<Order> = {
+  // ...
+  maxExportRows: 50_000,
+  preQuery: async ({ query, session, client, requestState }) => {
+    const orgId = await resolveOrg(client, session);
+    requestState?.set(SCOPE, orgId); // absent on /api/ds — only export passes it
+    return { ...query, match: { ...query.match, orgId } };
+  },
+  beforeExport: async ({ session, requestState, rowCount }) => {
+    // An extra condition beyond the `export` requirement (here: the resolved org must allow it)
+    if (!(await orgAllowsExport(client, requestState.get(SCOPE)))) {
+      throw new UserError('Exports are switched off for this organisation');
+    }
+    logger.info('orders exported', { orgId: requestState.get(SCOPE), rowCount });
+  },
+};
+```
+
+- `/api/export-ds` checks the `export` requirement; a DataSource with no `export` entry is not
+  exportable. `beforeExport` is for conditions beyond it.
+- A test that assigns `process.env.TZ` must be named `*.tz.test.ts` (runs in forked processes;
+  worker threads ignore the assignment).
+
+### What a delete gets (scope, lock, audit)
+
+`postDataSource` pre-reads the rows of a DELETE (as of an UPDATE) through the scoped
+`queryDataSource`, before `beforeDelete` runs:
+
+- **Scope.** A key the caller cannot query is `Record not found for delete`: another app's row on
+  a shared schema (`APP_ID` / `APP_ID_OR_CORE`), or a row this DataSource's `preQuery` hides. So
+  deleting needs the `query` requirement, and a `preQuery` that hides a row also protects it. One
+  out-of-scope row refuses the whole post.
+- **Optimistic lock.** A posted row carrying `updatedAt` must match the database, or the delete
+  fails with the "has been updated by … since it was read" error. A row posted WITHOUT `updatedAt`
+  (`{ id, _status: 'D' }`, server code cleaning up by key) is deleted as-is. Client stores post
+  full rows, so UI deletes are locked; a store with `select` should include `updatedAt`.
+- **Audit.** After the DELETE, one "Removed" `wv_audit` row per non-null audited attribute, from
+  the DATABASE row, identity (`update: false`) columns included (once the row is gone they are the
+  only record of it). `skipDeleteAudit: true` turns this off on a high-churn table (1,000 rows × 15
+  columns ≈ 15,000 audit rows); the delete stays scoped and locked. Do not also call
+  `writeLifecycleAudit({ operation: 'delete' })` in `afterDelete` (double rows); it remains the way
+  to audit an INSERT, which is not audited for you.
+- **The lock is atomic, for updates and deletes.** The version the pre-read saw rides into the
+  `UPDATE` / `DELETE` itself (`… AND date_trunc('milliseconds', t.updated_at) = v.wv_expected_updated_at`),
+  so an edit committed between pre-read and write is not silently overwritten: a row that does not
+  come back fails the whole post ("Record has been updated by someone else since it was read, while
+  this update was being saved"). No row is locked before your hooks, so a hook that locks a PARENT
+  row keeps its order (parent, then the posted row).
+- **A `beforeUpdate` / `beforeDelete` hook that WRITES THE ROW BEING POSTED sets
+  `lockRowsBeforeHooks: true`.** Such a write moves `updated_at`, which the predicate cannot tell
+  from somebody else's edit; without the option the post is always refused, with an error naming
+  it. With it, the framework verifies the version and locks the posted rows BEFORE the hook. Cost:
+  lock ORDER. The posted rows are locked before anything the hook locks, so a hook that also locks
+  a row other code locks FIRST (a parent) deadlocks; take that lock in `beforePost`, which runs
+  earlier. A hook that only validates, reads, or locks/deletes OTHER tables' rows must NOT set it.
+  Writing the posted row without touching `updated_at` (restamping an owner column) needs nothing.
+- Raw SQL elsewhere that edits a row should bump `updated_at`, or the check cannot see it. A
+  `type: 'Table'` DataSource over a VIEW is not version-checked.
+- `skipQueryForUpdate: true` skips the pre-read for deletes too, and so all three. Only for tables
+  core writes itself, never one a user edits.
+- **`beforeDelete` receives `previousRows`**: the pre-read's database rows, in the same order as
+  `rows`. `rows` are what the caller POSTED (the key is real, every other field is whatever was
+  sent), so a hook that allows or refuses a delete by a field (`isProtected`, `status`, an owner)
+  reads `previousRows`. It is `undefined` with `skipQueryForUpdate`.
+
+### The app-ownership column is never updated
+
+An attribute with `defaultValue: 'APP_ID'` or `'APP_ID_OR_CORE'` decides which app a row belongs
+to: stamped on insert whatever the caller sent, and every query (the update and delete pre-reads
+included) is filtered by it. **An UPDATE through `postDataSource` never writes it**, whatever the
+definition says (`DefaultAttribute` is `update: true`, and most definitions spread it): a posted
+`appId` is replaced with the database value before `beforeUpdate`, left out of the SET clause, not
+audited, and not required in the posted row. Otherwise a caller could move a row into a sibling app
+on a shared schema, or into or out of `'core'`, which every app reads.
+
+- Still write `update: false` on the attribute: it is what `/api/ds/list` and the client report.
+- A hook that must change the owner does its own `UPDATE` (as `UserRolesDS.beforeUpdate` does to
+  restamp a grant); setting `row.appId` in `beforeUpdate` changes the echo, not the database.
+- Raw SQL and server actions are not covered: scope those by `app_id` yourself.
+
+### Cascade Delete Pattern (afterDelete)
+
+Use `afterDelete` to cascade delete related records:
+
+```typescript
+import type { DataSource, DBRow } from '@wayvo-ai/core/common';
+import { UserError } from '@wayvo-ai/core/common';
+import { DefaultAttribute, DefaultDataSource, fullAccess } from '@wayvo-ai/core/ds';
+import type { PgPoolClient } from '@wayvo-ai/core/server';
+import type { Session } from '@wayvo-ai/core/auth';
+import type { Project } from '@/lib/common/ds/types/module/Project';
+
+export const ProjectDS: DataSource<Project> = {
+  ...DefaultDataSource,
+  // ... attributes and access ...
+
+  async afterDelete(props: {
+    rows: DBRow<Project>[];
+    session: Session;
+    client: PgPoolClient;
+  }): Promise<DBRow<Project>[]> {
+    const { client, rows } = props;
+
+    if (rows.length === 0) return rows;
+    // Optional safety check: refuse bulk deletes
+    if (rows.length > 1) throw new UserError('Bulk deletion is not supported. Please delete one at a time.');
+    const projectId = rows[0].projectId;
+    if (!projectId) return rows;
+
+    await client.query(`DELETE FROM project_tasks WHERE project_id = $1`, [projectId]);
+    await client.query(`DELETE FROM project_roles WHERE project_id = $1`, [projectId]);
+
+    return rows;
+  },
+};
+```
+
+`afterDelete` runs in the delete's transaction. Type rows as `DBRow<T>` (not `Row<T>`), import
+`Session` from `@wayvo-ai/core/auth` (not `/server`), and give the explicit return type
+`Promise<DBRow<T>[]>`.
+
+### Friendly delete errors for ON DELETE RESTRICT
+
+When a child FK is **ON DELETE RESTRICT**, add `beforeDelete` that counts dependents and throws **`UserError`** so the user sees a clear message instead of a raw FK error.
+
+`COUNT(*)` may arrive as a string (pg bigint): coerce with `Number(...)`. Run the counts
+**sequentially** on the hook's `client`, never `Promise.all` on one `PgPoolClient` (node-postgres
+deprecates overlapping `client.query()` calls and removes them in pg@9). `parallelReadQueries` does
+not fit either: a hook must read through the delete's own transaction client.
+
+Use **RESTRICT** when deleting the parent would leave invalid data; use **CASCADE** when children are owned and should disappear with the parent.
+
+```typescript
+beforeDelete: async ({ rows, client }) => {
+  for (const row of rows) {
+    const children = await client.query<{ count: string | number }>(
+      `SELECT COUNT(*) AS count FROM child_table WHERE parent_id = $1`,
+      [row.id],
+    );
+    const links = await client.query<{ count: string | number }>(
+      `SELECT COUNT(*) AS count FROM link_table WHERE parent_id = $1`,
+      [row.id],
+    );
+    const nChildren = Number(children.rows[0]?.count ?? 0);
+    const nLinks = Number(links.rows[0]?.count ?? 0);
+    const parts: string[] = [];
+    if (nChildren > 0) parts.push(`${nChildren} child row(s)`);
+    if (nLinks > 0) parts.push(`${nLinks} link(s)`);
+    if (parts.length > 0) {
+      throw new UserError(`Cannot delete: ${parts.join(', ')} still reference this record. Remove them first.`);
+    }
+  }
+  return rows;
+},
+```
+
+### Hook Context
+
+- `session` - Current user session (user info, `authorize(session, P)` for permission checks; never read `session.user.roles`)
+- `client` - Database transaction client (same transaction as main operation)
+- Throwing `UserError` shows message to user and rolls back transaction
+- Throwing other errors logs to server and shows generic error to user
+- `skipDML: true` in beforeInsert/beforeUpdate skips the actual DML (for custom handling)
+
+## Querying: filters, grouping, server-side reads
+
+A query is `{ match, filters, sort, limit, offset, select, groupBy, aggregate }`. `match` is
+equality (`{ status: 'open' }`); `filters` is a list of `{ <attribute>: { <operator>: value } }`.
+The operators, by attribute type (an unknown one is refused by the server):
+
+| Type | Operators |
+|---|---|
+| `Text` | `is`, `not`, `like` (contains), `nct` (does not contain), `sw` (starts with), `ew` (ends with), `slt`, `sgt`, `empty`, `notempty`; several values: `in`, `nin`. There is no `contains` or `con` |
+| `Number` | `eq` / `is`, `ne` / `not`, `gt`, `gte`, `lt`, `lte`, `null`, `notnull`; `in`, `nin`, `bn` (between) |
+| `Date` | `on`, `noton`, `before`, `after`, `onorbefore`, `onorafter`, `beforetime`, `bn`, `empty`, `notempty`, and the relative ones: `today`, `yesterday`, `tomorrow`, `thisweek`, `thismonth`, `thisquarter`, `thisyear`, `last7days` / `last14days` / `last28days`, `next7days` / `next14days` / `next28days`, `inthepast`, `inthefuture` |
+| `Boolean` | `istrue` (`{ istrue: false }` for false: there is no `isfalse`), `empty`, `notempty` |
+| `UUID` | `is`, `not`, `empty`, `notempty`, `isafter`, `isbefore`, `in`, `nin` |
+| `TextArray` | `hasany` (overlap), `hasall` (contains all), `notany`, `empty`, `notempty` |
+
+- Text matching is case-sensitive unless the filter says `ignoreCase: true`:
+  `{ name: { like: 'acme', ignoreCase: true } }`. `like` wraps the value in `%` itself.
+- A calculated attribute can be filtered, sorted and grouped: its SQL goes into the clause.
+
+**One free-text search over several columns:** a calculated, filter-only attribute, then one
+smart-search column on it with `defaultOperator: 'like'` (`page-pattern.mdc` §6). `x` is the alias
+core gives the DataSource's own table.
+
+```typescript
+{
+  ...DefaultAttribute,
+  code: 'searchText', name: 'Search', type: 'Text',
+  column: "concat_ws(' ', x.order_number, x.customer_name, x.reference)",
+  calculated: true,
+  select: false, insert: false, update: false, export: false, audit: false,
+  description: 'Filter-only: order number, customer and reference joined by spaces. Never returned.',
+},
+// filters: [{ searchText: { like: 'acme', ignoreCase: true } }]
+```
+
+**Grouping and totals** go through the same DataSource (and its access and row filters):
+`groupBy: ['status']` with `aggregate: [{ func: 'Count', code: 'id', intoCode: 'total' }]`
+(`Avg`, `Count`, `DistinctCount`, `Max`, `Min`, `Sum`). `aggregate` without `groupBy` returns one
+totals row. `Count` of a column counts its non-null values. `select` cannot be combined with
+either, and both take only selectable attributes: one with `select: false` (the `searchText`
+above) fails with "is not allowed in groupBy".
+
+**Distinct values for a filter's options:** `query: { groupBy: ['carrier'], limit: 1000 }`, read
+on the client as a side read (`handleResponse`, `noClear: true`) on a store of its own, with a new
+query object per read (`store-pattern.mdc`).
+
+**From server code** (an action handler, a job, a hook) call the DataSource directly. There is no
+query without a session: an action passes its own, a job `currentJobSession()`, other trusted code
+`makeServiceSession(…)` (`permissions-pattern.mdc`), and the DataSource's `access` is checked
+against it.
+
+```typescript
+import { queryDataSource } from '@wayvo-ai/core/ds';
+
+const { rows } = await queryDataSource(client, session, EntityDataSource, {
+  match: { isActive: true },
+  filters: [{ name: { like: 'acme', ignoreCase: true } }],
+  sort: { createdAt: -1 },
+  limit: 100,
+});
+```
+
+## Registration
+
+Each module's `index.ts` exports a map keyed by DataSource id; the root `index.ts` spreads it into
+`DataSources`:
+
+```typescript
+// src/lib/server/ds/defs/module/index.ts
+import { EntityDataSource } from './EntityDS';
+export const ModuleDataSources = {
+  Entity: EntityDataSource,
+};
+
+// src/lib/server/ds/defs/index.ts
+import { ModuleDataSources } from './module';
+export const DataSources = {
+  // ... existing
+  ...ModuleDataSources,
+} as const;
+```
+
+## A DataSource on a secondary database
+
+`database: '<name>'` runs the DataSource's SQL on a database from the `databases` config block instead of
+the app's own. It must be `readOnly: true`. See `secondary-databases.mdc` for the rules and for
+`getPrimaryClient()` in hooks.

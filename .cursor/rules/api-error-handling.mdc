@@ -1,0 +1,51 @@
+---
+description: API route error responses must use createErrorResponse (match /api/ds)
+globs: src/app/api/**/*.ts
+alwaysApply: false
+---
+
+# API Route Error Handling
+
+When writing or updating `src/app/api/**/route.ts` catch blocks, use core `createErrorResponse` — same contract as `/api/ds`.
+
+Do **not** return raw `e.message`, `getErrorMessage(error)`, or hand-built `{ status: 'ERROR', message: ... }` for unexpected failures.
+
+```typescript
+import { auth } from '@wayvo-ai/core/auth';
+import { logger, createErrorResponse } from '@wayvo-ai/core/server';
+
+export async function GET(request: Request) {
+  const session = await auth();
+  if (!session) {
+    return Response.json({ status: 'ERROR', message: 'Unauthorized' }, { status: 401 });
+  }
+
+  try {
+    // ...
+    return Response.json({ status: 'OK', data });
+  } catch (e: unknown) {
+    logger.error('My API error', e);
+    return Response.json(createErrorResponse(e, session), { status: 500 });
+  }
+}
+```
+
+## Rules
+
+- Prefer `withDBSessionRoute` and friends, which already answer errors with `createErrorResponse`;
+  write the catch yourself only in a route that is not wrapped.
+- Pass `session` when available, so holders of `core.diagnostics.view` (granted to `admin`,
+  `app_admin`) still get technical details.
+- Pass `null` when there is no session → sanitized for everyone.
+- Keep `logger.error(...)` for server logs; client message comes from `createErrorResponse`.
+- Intentional client messages: throw / return via `UserError` (handled inside `createErrorResponse`).
+
+## Bad
+
+```typescript
+// ❌ Leaks internals to every role
+return Response.json(
+  { status: 'ERROR', message: e instanceof Error ? e.message : 'Database query failed' },
+  { status: 500 },
+);
+```

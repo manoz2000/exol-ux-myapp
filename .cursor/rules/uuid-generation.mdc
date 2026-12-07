@@ -1,0 +1,23 @@
+---
+description: Generate persisted IDs with generateUUID (UUIDv7). Never import from uuid. Apply when creating IDs, UUIDs, primary keys, or test fixtures.
+alwaysApply: true
+---
+
+# UUID Generation (v7)
+
+Persisted IDs must be **UUIDv7** (time-ordered). Always call `generateUUID()`. Do not import from the `uuid` package.
+
+```typescript
+import { generateUUID } from '@wayvo-ai/core/common';
+
+const id = generateUUID();
+```
+
+```typescript
+// ❌ Don't
+import { v4, v7 } from 'uuid';
+import { v7 as uuid } from 'uuid';
+crypto.randomUUID(); // not for persisted ids
+```
+
+`crypto.randomUUID()` is reserved for non-persisted tokens (CSP nonces). DataSource PK `defaultValue: 'UUID'` also emits v7.

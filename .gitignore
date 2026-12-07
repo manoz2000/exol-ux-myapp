@@ -12,17 +12,20 @@
 
 # testing
 /coverage
+.vitest
 
 # next.js
 /.next/
+/.next-docker/
 /out/
+
 
 # production
 /build
+/dist
 
 # misc
 .DS_Store
-*.pem
 
 # debug
 npm-debug.log*
@@ -30,9 +33,8 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# local env files
-.env*.local
-.env
+# env files (can opt-in for committing if needed)
+.env*
 
 # vercel
 .vercel
@@ -40,9 +42,68 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+/logs/
+/src/app/change-me
+code-*.zip
 
-# cache
-.cache
-.eslintcache
-.turbo
-.swc
+# Playwright
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
+config/local.yml
+
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+hf_cache
+.github/workflows/fly-deploy.yml
+/.opencode
+/.neovate
+/.mux
+/.openhands
+/.pi
+/.qoder
+/.trae
+/.windsurf
+/.zencoder
+/.cline
+/.codebuddy
+/.commandcode
+/.continue
+/.crush
+/.factory
+/.goose
+/.kilocode
+/.kiro
+/.mcpjam
+/.qwen
+/.roo
+/unifi
+/.agent
+/.agents
+/.gemini
+/.github/skills
+/.codex
+.cursor/skills/docx
+.cursor/skills/pdf
+skills/docx
+.cursor/plans/unifi_portal_task_management_system_c0e5794b.plan.md
+scripts/export-plan-to-docx.ts
+wayvo-auth-cf2d56beddf0.json
+/.playwright-mcp
+/*.png
+.mcp.json
+.claude/settings.local.json
+.cursor/mcp.json
+.claude/launch.json
+/.superpowers
+
+# vendored wayvo-rs build output and local model/PDFium downloads
+/wayvo-rs/target/
+/wayvo-rs/model/
+/wayvo-rs/lib/
+pwd.txt

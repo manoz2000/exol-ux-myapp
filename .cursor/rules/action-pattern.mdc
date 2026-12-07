@@ -1,0 +1,508 @@
+---
+description: Pattern for creating server actions
+globs: src/lib/server/actions/**/*.ts
+alwaysApply: false
+---
+
+# Server Action Pattern
+
+Server actions are **type-safe functions** for queries and mutations that don't fit the DataSource
+pattern (charts, reports, aggregations, business-logic mutations). One declaration,
+`defineAction({ name, requires, input, handler, … })`, carries everything: requirement, validation,
+rate limit, log policy, workflow and MCP exposure. No side maps, no codegen. Every call is
+authenticated, runs in a transaction, is activity-logged with params and timing, and is cached on the
+client by `useQuery`.
+
+## Actions vs DataSource vs API routes
+
+| Use case | Solution |
+|---|---|
+| Standard CRUD, paginated lists, single-entity operations with a DataSource | DataSource + `useStore` |
+| Charts, reports with custom SQL, multi-table analytics, dashboard stats | **Action** + `useQuery` |
+| Custom business-logic mutations | **Action** + `useMutation` |
+| Webhooks, public (pre-auth) endpoints, file streaming, specific HTTP methods | API route (`route.ts`) |
+
+Prefer an action over an API route: end-to-end type inference, built-in caching, `UserError`
+handling, no fetch boilerplate, colocation with the page, and access declared on the definition.
+
+## Where actions live
+
+- **Colocated** (`src/app/(secure)/<module>/<feature>/action.ts`, next to `page-content.tsx`): dashboard
+  stats, page-specific reports, feature summaries.
+- **Centralized** (`src/lib/server/actions/`): actions shared by several pages, admin operations,
+  shared business logic.
+
+```
+src/lib/server/actions/
+├── index.ts               # APP_ACTIONS (spreads every module's X_ACTIONS)
+├── admin.ts               # ADMIN_ACTIONS
+├── module/
+│   ├── index.ts           # the module's X_ACTIONS list
+│   └── entity-actions.ts  # entity handlers
+└── comments.ts            # COMMENTS_ACTIONS
+```
+
+## `defineAction`
+
+```typescript
+/* Copyright (c) 2024-present Wayvo Corp. */
+
+import type { PgPoolClient } from '@wayvo-ai/core/server';
+import type { Session } from '@wayvo-ai/core/auth';
+import { authorize, defineAction } from '@wayvo-ai/core/server';
+import { AUTHENTICATED, UserError } from '@wayvo-ai/core/common';
+import { APP_PERMISSIONS } from '@/lib/common/permissions';
+import { z } from 'zod';
+
+// Tuple input — positional params, matching the handler's own signature
+async function fetchEntityById(client: PgPoolClient, session: Session, entityId: string) {
+  const result = await client.query('SELECT * FROM entity WHERE id = $1', [entityId]);
+  return result.rows[0] || null;
+}
+
+export const getEntityById = defineAction({
+  name: 'getEntityById',
+  requires: AUTHENTICATED,
+  input: z.tuple([z.string().meta({ title: 'Entity id' })]),
+  handler: fetchEntityById,
+});
+
+// Object input — one named-params argument (3+ params rule), with output + rateLimit
+export const createEntity = defineAction({
+  name: 'createEntity',
+  description: 'Create a new entity for the current user.',
+  requires: APP_PERMISSIONS.entities.manage,
+  input: z.strictObject({ name: z.string(), description: z.string().optional() }),
+  output: z.object({ id: z.string(), name: z.string() }),
+  rateLimit: { limit: 30 },
+  handler: async (client: PgPoolClient, session: Session, input) => {
+    const result = await client.query(
+      `INSERT INTO entity (id, name, description, created_by, created_at)
+       VALUES (gen_ulid(), $1, $2, $3, NOW())
+       RETURNING *`,
+      [input.name, input.description, session.user.userName],
+    );
+    return result.rows[0];
+  },
+});
+
+// A row-dependent check in the handler: owner, or a holder of the manage permission.
+export const updateEntityStatus = defineAction({
+  name: 'updateEntityStatus',
+  requires: AUTHENTICATED,
+  input: z.tuple([z.string().meta({ title: 'Entity id' }), z.enum(['active', 'inactive'])]),
+  handler: async (client: PgPoolClient, session: Session, entityId: string, status: 'active' | 'inactive') => {
+    const entity = await client.query('SELECT user_id FROM entity WHERE id = $1', [entityId]);
+    // Same answer for "missing" and "not yours".
+    if (!entity.rows[0] || (entity.rows[0].user_id !== session.user.id && !authorize(session, APP_PERMISSIONS.entities.manage))) {
+      throw new UserError('Entity not found');
+    }
+    const result = await client.query(
+      `UPDATE entity SET status = $1, updated_at = NOW(), updated_by = $2 WHERE id = $3 RETURNING *`,
+      [status, session.user.userName, entityId],
+    );
+    return result.rows[0];
+  },
+});
+```
+
+Rules:
+
+1. **Never in a `'use server'` module.** `defineAction` returns a plain object, and Next rejects any
+   export from a `'use server'` file that is not an async function (this once broke production
+   builds). Reference an existing implementation as `handler: importedFn` from an ordinary module; a
+   registered action dispatches through `/api/action`, never as a Next Server Action.
+2. **`handler`** is a plain async function (or reference): `(client: PgPoolClient, session: Session,
+   ...args)` for a tuple `input`, `(client, session, input)` for an object `input`. Never pass
+   `withDBSessionAction(...)` as `handler`; that wrapper is a different call path.
+3. **`input` is a zod tuple (positional) or object (named params).** Tuple is the default and keeps the
+   handler's positional signature; object is for 3+ params (`named-parameters.mdc`) and is the only
+   shape MCP exposes. The **parsed** values reach the handler, so defaults and transforms apply.
+4. **Every object schema in `input`, at any depth, is `z.strictObject`** (or `.strict()`). `z.object`,
+   `z.looseObject`, `.passthrough()`, `.catchall(x)` (any `x` but `z.never()`) and `.catch()` fail
+   boot, with one error listing every `action → path`.
+5. **A param that does not match throws a `UserError`** in every app and environment, an undeclared
+   key included. The message names each issue's path and code (never a value); the client gets
+   `{ status: 'ERROR', message }` (toasted via `showError`, plus the hook's error state) and the server
+   logs it at `error` (`[actions] params do not match schema`). Fix a caller that sends an undeclared
+   key by declaring it (`.optional()` if sometimes absent), never by loosening the object.
+6. **`z.any()` is the unchecked marker** for a param not yet typed (`z.unknown()` does not work:
+   `unknown` is not assignable to a typed handler param). `z.custom()`, `z.instanceof()`,
+   `z.record(…, z.any())` and `z.looseRecord` are unchecked too; the strict rule covers object schemas
+   only.
+7. **`name`** matches `^[A-Za-z_$][A-Za-z0-9_$]{0,99}$`. **`requires`** is required (see
+   "Requirements"); `roles` fails boot.
+8. **Optional policies on the definition**: `output` (zod schema the return must satisfy, checked at
+   compile time), `description` (workflow label / MCP), `secretParams: true` (redacts params in the
+   activity log), `rateLimit` (`RateLimitRule`), `workflowCallable: true` (see "Workflow Call Action"),
+   `feature` (`'commandCenter' | 'commandCenterDashboard' | 'commandCenterMcpServers' | 'durable' |
+   'flow'`: inert unless that feature is on), `overrides: true` (below).
+
+**Client:** never import an implementation module; call `useQuery` / `useMutation` with the registered
+`ActionName`, typed by this app's `ActionTypeRegistry` augmentation ("App setup" below).
+
+## Parallel reads: `parallelReadQueries`, never `Promise.all` on `client`
+
+Never run several `client.query()` calls concurrently on one `PgPoolClient` (`Promise.all`, or
+concurrent helpers sharing the same `client`): node-postgres only queues them, warns `Calling
+client.query() when the client is already executing a query is deprecated`, and pg@9 removes it.
+
+For independent read fan-out use `parallelReadQueries` (`@wayvo-ai/core/server`). It checks out
+one read-only-pool connection per callback, runs them truly in parallel and releases each in a
+`finally`:
+
+```typescript
+const [counts, topRules, topExamples] = await parallelReadQueries(
+  (c) => c.query<CountRow>(COUNTS_SQL),
+  (c) => c.query<RuleRow>(TOP_RULES_SQL),
+  (c) => c.query<ExampleRow>(TOP_EXAMPLES_SQL),
+);
+```
+
+- **Variadic args, not an array**: an array collapses the per-slot result types to `unknown`.
+- Callbacks get a `PgPoolReadOnlyClient` (extends `PgPoolClient`), so helpers typed
+  `(client: PgPoolClient, …)` pass straight through.
+- **Reads only** (`default_transaction_read_only = on`). Writes, and anything needing consistency with
+  a write (`SELECT … FOR UPDATE` then `UPDATE`), stay sequential on the action's `client`.
+- Each call holds N read-only connections at once: keep fan-outs to 2–8 queries.
+- A handler that no longer uses its `client` renames it `_client` but keeps it: `invokeAction` always
+  passes `(client, session, ...parsed)`.
+- Importing `parallelReadQueries` makes `@wayvo-ai/core/server` a **value** import, which
+  drags `server-only` into Vitest: unit tests of that action file must mock the barrel.
+
+## Registering: one list per module, one per app
+
+```typescript
+// src/lib/server/actions/module/index.ts
+import { getEntityById, createEntity, updateEntityStatus } from './entity-actions';
+export { getEntityById, createEntity, updateEntityStatus };
+export const ENTITY_ACTIONS = [getEntityById, createEntity, updateEntityStatus] as const;
+
+// src/lib/server/actions/index.ts
+export const APP_ACTIONS = [...ENTITY_ACTIONS, ...OTHER_MODULE_ACTIONS] as const;
+```
+
+`APP_ACTIONS` never contains core's actions: core registers its own inside `initializeServer`, so
+never spread `CORE_ACTIONS` into it. Wiring it to `ServerConfig.actions`: "App setup" below.
+
+`registerActions` validates every definition (core's plus the app's) at boot: a duplicate `name` is a
+boot error, not a silent shadow, unless the app definition sets `overrides: true`; a
+`workflowCallable` tuple action with an element lacking `.meta({ title })` also fails boot.
+
+## Overriding a core action (`overrides: true`)
+
+```typescript
+import { defineAction, getCoreActionHandler } from '@wayvo-ai/core/server';
+
+export const updateAvatar = defineAction({
+  name: 'updateAvatar',
+  overrides: true,
+  requires: AUTHENTICATED,
+  input: z.tuple([z.string().nullable().optional().meta({ title: 'Image' })]),
+  handler: async (client, session, image) => {
+    const stored = await persistUserAvatarImage({ userName: session.user.userName, image });
+    return getCoreActionHandler('updateAvatar')(client, session, stored);
+  },
+});
+```
+
+- The app definition replaces core's WHOLE definition (requirement, input, handler, rate limit,
+  workflow flags): restate anything of core's you want to keep. `ActionParams` / `ActionOutput` for
+  the name come from the app's definition.
+- `getCoreActionHandler(name)` returns core's original handler, read from `CORE_ACTIONS` (never the
+  override itself).
+- Boot fails when `overrides: true` names no core action (stale), when two app definitions share a
+  name, and when a core definition sets `overrides`. Each override is logged once at `info`.
+- Reserve it for a deliberate product difference. A behaviour every app wants belongs in core.
+
+## Calling actions from the client
+
+All hooks come from `@wayvo-ai/core/client`. `useQuery` status is
+`'loading'` (not `'pending'`); `error` is a `string`.
+
+Trailing `undefined` args are dropped before sending, so an unset optional param reaches the handler
+as `undefined`. An interior `undefined` arrives as `null` (JSON has no `undefined`): a param that can
+receive `null` declares `.nullable()` / `.nullish()`. `null`, `0`, `''` and `false` are sent as given.
+
+```typescript
+import { useQuery, useQueryWithOptions, useSuspenseQuery, useMutation, prefetchQuery } from '@wayvo-ai/core/client';
+
+// useQuery — params follow the action name; fully typed from the definition
+const result = useQuery('getChartData', startDate, endDate);
+if (result.status === 'loading') return <Loader />;
+if (result.status === 'error') return <Error message={result.error} />;
+return <Chart data={result.data} />;
+
+// useQueryWithOptions — options first, then params
+const live = useQueryWithOptions('getDashboardMetrics', {
+  staleTime: 60_000,
+  refetchInterval: 30_000,
+  refetchOnWindowFocus: true,
+  enabled: !!dashboardId,
+  retry: 2,
+  retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 30_000),
+}, dashboardId);
+
+// useSuspenseQuery — no loading branch; wrap in <Suspense fallback={<Loader />}>
+const data = useSuspenseQuery('getChartData', { retry: 3, staleTime: 60_000 }, startDate, endDate);
+
+// Prefetch (e.g. on hover)
+<button onMouseEnter={() => prefetchQuery('getChartData', {}, chartId)}>View chart</button>
+```
+
+Options (defaults in brackets):
+
+| Option | `useQueryWithOptions` | `useSuspenseQuery` | `prefetchQuery` |
+|---|---|---|---|
+| `staleTime` ms [Infinity] | yes | yes | — |
+| `refetchOnWindowFocus` [false] | yes | — | — |
+| `refetchInterval` ms [none] | yes | — | — |
+| `enabled` [true] | yes | — | — |
+| `retry` [0], `retryDelay` ms or `(attempt) => ms` [1000] | yes | yes | yes |
+
+`QueryResult<T>` (type import from the same module) is `{ status: 'loading' } | { status: 'error';
+error: string } | { status: 'success'; data: T }`. The `isPublic` option posts to `/api/p/action`,
+which core does not serve: there are no public actions.
+
+### Mutations
+
+```typescript
+const createEntity = useMutation('createEntity', {
+  invalidateOnSuccess: ['getEntities', 'getEntityCount'],   // action names
+  invalidateStoresOnSuccess: [
+    'Entities',                                                // a datasourceId
+    { datasourceId: 'Entities', page: 'entities-page', alias: 'entities-list' }, // precise target
+  ],
+  onSuccess: (result) => { /* typed ActionOutput<'createEntity'> */ },
+  onError: (message) => { /* in addition to the toast */ },
+});
+
+try {
+  await createEntity({ name: 'New Entity' });
+} catch {
+  // already shown via showError()
+}
+```
+
+When a mutation changes data a dashboard shows, include the dashboard's queries in
+`invalidateOnSuccess` too.
+
+### Cache invalidation and debugging
+
+```typescript
+import { invalidateQuery, invalidateQueries, invalidateAllQueries } from '@wayvo-ai/core/client';
+
+invalidateQuery('getEntities');           // every query of an action
+invalidateQuery('getEntity', '123');      // one param set
+invalidateQueries(['getEntities', 'getEntityCount']);
+invalidateAllQueries();                   // e.g. on logout
+```
+
+In development the WAYVO Devtools panel (`⌘⇧D` / `Ctrl+Shift+D`) shows activity, cached queries,
+mutation history and live `useStore` instances.
+
+## Requirements (`requires`)
+
+| `requires` | Who may call |
+|---|---|
+| `AUTHENTICATED` | Any signed-in, non-guest user |
+| A permission (`APP_PERMISSIONS.entities.manage`) | A user whose roles grant it in this app (`implies` closure included) |
+
+- A permission object or `AUTHENTICATED`, never a string or a role. `PUBLIC` is refused: an action
+  reachable pre-auth is an API route instead.
+- Roles are data: starting grants ship in the app's migrations, and administrators grant permissions
+  to roles on the roles page. Define permissions with `definePermissions` and their default grants
+  with `defaultRoles` + `pnpm wayvo grants:new` (`permissions-pattern.mdc`).
+- A check that depends on the row goes in the handler: `authorize(session, P)` returns a boolean,
+  `requireAuthorized(session, P)` throws `PermissionRequiredError`. Never read `session.user.roles`
+  (internal; a boundary test fails on it).
+
+## Error handling
+
+Registered actions (and the `with*Action` wrappers) answer errors with `createErrorResponse`, like
+`/api/ds`:
+
+- `UserError`: its message reaches every caller.
+- `PermissionRequiredError`: HTTP 403 `{ status: 'ERROR', message, retryable: false, code:
+  'PERMISSION_REQUIRED', permission: '<key>' }`, message from the permission's title.
+- Anything else: technical details for holders of `core.diagnostics.view` (granted to `admin`,
+  `app_admin`), sanitized messages for everyone else.
+
+```typescript
+export async function sensitiveHandler(client: PgPoolClient, session: Session) {
+  requireAuthorized(session, APP_PERMISSIONS.entities.manage); // 403 PERMISSION_REQUIRED
+  try {
+    await client.query('...');
+  } catch (error) {
+    logger.error('Database error:', error);          // logged, not exposed
+    throw new UserError('An error occurred. Please try again.');
+  }
+}
+```
+
+An API route uses `withDBSessionRoute` (already on `createErrorResponse`); a hand-written catch returns
+`Response.json(createErrorResponse(e, session), { status: 500 })`.
+
+## How `/api/action` runs a call
+
+Core's `/api/action` route (`actionRoute`, re-exported by this app — "App setup" below) runs on the DataSource infrastructure:
+
+- **Preflight**, before any DB client is checked out: registry lookup, feature gate, requirement check
+  (`authorize`), param validation and the rate-limit charge.
+- **Transaction**: the handler runs inside the route's `withDBSessionRoute` transaction.
+- **Activity log**: every call with params and timing (`secretParams: true` redacts params).
+- **Errors**: `createErrorResponse`, as above.
+
+## Direct Next.js Server Actions (a separate channel)
+
+File-level `'use server'` is only for genuine browser RPC entry points (functions imported into client
+components). Internal helpers and `/api/action` handlers stay ordinary server modules. Keep form
+wrappers thin and keep `Session` / `PgPoolClient` helpers outside the action modules. Import
+providers from `@wayvo-ai/core/ui/providers` in shared layouts and `@wayvo-ai/core/ui/auth`,
+`/server/actions/login` or `/server/actions/password-reset` at feature call sites (the broad `/ui`
+and `/pages` barrels are gone because one import pulled every feature's actions into the graph).
+
+Their wrappers, never a `defineAction({ handler })`:
+
+```typescript
+import { withDBSessionAction, withSessionAction, withDBAction } from '@wayvo-ai/core/server';
+
+export const a = withDBSessionAction(async (client, session, arg1) => { /* DB + session */ });
+export const b = withSessionAction(async (session, arg1) => { /* session, no DB */ });
+export const c = withDBAction(async (client, arg1) => { /* DB, no session: public */ });
+```
+
+They rate limit only when given an `options` argument (`{ name, rateLimit }`); without one the call
+is unmetered.
+
+## Example: chart action
+
+```typescript
+// src/lib/server/actions/dashboard/chart-actions.ts
+interface SalesDataPoint { date: string; revenue: number; orders: number }
+
+async function fetchSalesChart(
+  client: PgPoolClient,
+  session: Session,
+  startDate: string,
+  endDate: string,
+  groupBy: 'day' | 'week' | 'month',
+): Promise<SalesDataPoint[]> {
+  const result = await client.query<SalesDataPoint>(
+    `SELECT DATE_TRUNC($3, order_date) AS date, SUM(total_amount) AS revenue, COUNT(*) AS orders
+       FROM orders
+      WHERE order_date BETWEEN $1 AND $2
+        AND customer_id = ANY (SELECT customer_id FROM user_customers WHERE user_id = $4)
+      GROUP BY DATE_TRUNC($3, order_date)
+      ORDER BY date`,
+    [startDate, endDate, groupBy, session.user.id],
+  );
+  return result.rows;
+}
+
+export const getSalesChart = defineAction({
+  name: 'getSalesChart',
+  requires: AUTHENTICATED,
+  input: z.tuple([
+    z.string().meta({ title: 'Start date' }),
+    z.string().meta({ title: 'End date' }),
+    z.enum(['day', 'week', 'month']).meta({ title: 'Group by' }),
+  ]),
+  workflowCallable: true,
+  handler: fetchSalesChart,
+});
+
+// Client: the name, the three params and data: SalesDataPoint[] are all inferred
+const result = useQuery('getSalesChart', '2024-01-01', '2024-12-31', 'month');
+```
+
+## Workflow Call Action
+
+`workflowCallable: true` exposes a definition to the workflow Call Action step. Its form is derived
+from `input` (`z.toJSONSchema(input, { io: 'input' })`), never hand-maintained:
+
+- A **tuple** gives one entry per element, labeled by its `.meta({ title })` (required at boot).
+- An **object** gives one entry per top-level property, optional when absent from `required`.
+- Nullable / union types reduce to their primitive widget with `nullable: true`; anything else (a
+  multi-type union, `z.any()`, arrays, objects) renders as a JSON text input.
+
+The step stores only the positional value array; the shape is re-derived from the live definition at
+run time, so changing a step's action or a definition's `input` never runs against a stale shape.
+`registerActions` collects every workflow-callable definition (core's and the app's) into the step's
+options; there is no separate list to maintain.
+
+## App setup (required, once per app)
+
+Core registers its own actions inside `initializeServer`; `ServerConfig.actions` carries only the
+app's list (required; `[]` for an app with none). There is no `actionRegistry` object, `coreActions`
+map, `ACTIONS` / `ACTION_ACCESS_ROLES` / `WORKFLOW_CALLABLE_ACTIONS` list: those fields live on each
+`defineAction({...})`.
+
+**1. `APP_ACTIONS`** in `src/lib/server/actions/index.ts` (see "Registering" above).
+
+**2. `ServerConfig.actions`** in `src/lib/server/init/server-config.ts`:
+
+```typescript
+import { APP_ACTIONS } from '../actions';
+
+const serverConfig: ServerConfig = {
+  // ... teams, dataSources, jobs, etc.
+  actions: APP_ACTIONS,
+};
+```
+
+**3. `src/types/actions.d.ts`** types every action name, param and output, like `src/types/flags.d.ts`:
+
+```typescript
+import type { APP_ACTIONS } from '@/lib/server/actions';
+
+declare module '@wayvo-ai/core/common' {
+  interface ActionTypeRegistry {
+    actions: typeof APP_ACTIONS;
+  }
+}
+```
+
+Without it `ActionName` is `string` and `useQuery` / `useMutation` calls are unchecked. `pnpm
+typecheck` must run `--incremental false` for the augmentation to be seen consistently (every app
+already does, for `FlagKeyRegistry`).
+
+**4. `actionRoute` re-export** in `src/app/api/action/route.ts`:
+
+```typescript
+import { actionRoute } from '@wayvo-ai/core/server/routes';
+const { POST } = actionRoute;
+export { POST };
+export const runtime = 'nodejs';
+```
+
+`src/components/core/WithActionData.tsx` is likewise a re-export (`'use client'; export {
+WithActionData as default } from '@wayvo-ai/core/ui/components';`) unless the app extends it, and
+`src/lib/core/client/useQuery.ts` is a re-export shim of `@wayvo-ai/core/client`. Both exist only so
+older imports compile: new code imports the hooks, invalidate helpers and query types from
+`@wayvo-ai/core/client`, `ActionName` / `ActionParams` / `ActionOutput` from `@wayvo-ai/core/common`,
+and `WithActionData` from `@wayvo-ai/core/ui/components`.
+
+**5. Strict inputs, pinned by a unit test.** The finder comes from `@wayvo-ai/core/common` (no server
+imports); `@wayvo-ai/core/server` is mocked because it does not load under Vitest's node environment,
+and `defineAction` must return its argument unchanged so the REAL schemas are walked. If an action
+module imports another core barrel that will not load either, stub only what it uses at import time:
+
+```typescript
+// src/lib/server/actions/__tests__/strict-inputs.test.ts
+import { findNonStrictActionInputs } from '@wayvo-ai/core/common';
+import { describe, expect, it, vi } from 'vitest';
+import { APP_ACTIONS } from '@/lib/server/actions';
+
+vi.mock('@wayvo-ai/core/server', () => ({ defineAction: (definition: unknown) => definition }));
+
+describe('APP_ACTIONS', () => {
+  it('declares only strict object inputs', () => {
+    expect(findNonStrictActionInputs(APP_ACTIONS)).toEqual([]);
+  });
+});
+```
+
+**6. No `actions.paramValidation`.** Delete any `actions: { paramValidation: … }` block from
+`config/*.yml` and any `WAYVO_ACTION_PARAM_VALIDATION` env var: core ignores both (the config schema
+strips them), so they cannot fail boot, but they do nothing.

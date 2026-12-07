@@ -1,0 +1,66 @@
+---
+description: Date Handling and Timezone Safety
+globs: "**/*.ts, **/*.tsx"
+alwaysApply: false
+---
+
+# Date handling
+
+Two kinds of value, handled differently:
+
+- A **calendar date** (`yyyy-MM-dd`: a due date, a period start) has no zone. Never convert it.
+- An **instant** (a timestamp: `createdAt`, an ISO string with time and offset) is shown in the
+  user's session time zone, the same on the server and in the browser.
+
+## Calendar dates: never `new Date('yyyy-MM-dd')` for display
+
+JavaScript parses a bare `yyyy-MM-dd` as **UTC midnight**; `toLocaleDateString()` then converts to
+the local zone and shows the previous day west of UTC.
+
+```typescript
+// WRONG: may show "May 10, 2025" in US time zones
+new Date('2025-05-11').toLocaleDateString('en-US');
+
+// RIGHT: format in UTC
+new Date('2025-05-11').toLocaleDateString('en-US', { timeZone: 'UTC' });
+
+// RIGHT: build a local date from the parts (a DB driver may hand you a Date, so accept both)
+function parseDateLocal(value: string | Date): Date {
+  if (value instanceof Date) return new Date(value.getFullYear(), value.getMonth(), value.getDate());
+  const [year, month, day] = value.split('-').map(Number);
+  return new Date(year, month - 1, day); // month is 0-based
+}
+```
+
+- Use UTC getters (`getUTCFullYear`, `getUTCMonth`, `getUTCDate`) on a date-only value.
+- Store and send calendar dates as `yyyy-MM-dd` strings. String comparison is safe for them
+  (`a > b`), and `addCalendarDays(day, n)` / `isValidCalendarDate` (`@wayvo-ai/core/common`) do arithmetic and
+  validation without a `Date`.
+- **"Today" depends on a zone.** `new Date().toISOString().slice(0, 10)` is today in UTC, which is
+  tomorrow or yesterday for part of the day elsewhere. When "today" must match what the user sees,
+  use `calendarDateInZone(Date.now(), timeZone)` (`@wayvo-ai/core/common`).
+
+## Instants: one zone, one set of conversions
+
+```typescript
+import { formatInZone } from '@wayvo-ai/core/common';
+import { useSessionTimeZone } from '@wayvo-ai/core/headless/table';
+
+const timeZone = useSessionTimeZone();
+formatInZone(row.createdAt, timeZone, 'MMM d, yyyy HH:mm');
+```
+
+- Do not call `format(parseISO(value))` on an instant for display: the server and the browser would
+  disagree (hydration mismatch, wrong day near midnight).
+- Server code that must agree with what the user sees (date filter day boundaries, a calendar date
+  posted for a date-and-time attribute) reads the zone with `getSessionTimeZone` (`@wayvo-ai/core/server`); with
+  none set it uses the server's zone.
+- Date inputs bound to an instant convert with `toZonedInputValue` / `fromZonedInputValue`
+  (`@wayvo-ai/core/common`).
+
+## Red flags
+
+- `new Date('yyyy-MM-dd')` or `new Date(row.startDate)` on a date-only string, then local formatting
+- `format(parseISO(...))` on a timestamp in a component
+- "Today" computed with `toISOString()` where the user's day matters
+- Tests that pass in one time zone and fail in another

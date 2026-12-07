@@ -1,0 +1,95 @@
+---
+description: File storage in this app — it is S3, Google Cloud Storage or Azure Blob Storage for its whole life; which API to use, and the rules for serving scanned files on GCS/Azure
+globs: ["src/**/*.ts"]
+alwaysApply: false
+---
+
+# Object Storage (S3 / GCS / Azure)
+
+This app is an **S3 app, a GCS app or an Azure app, permanently**. Its deployment's
+`storage.provider` (`WAYVO_STORAGE_PROVIDER`) is `s3` (the default), `gcs` or `azure`. Use that
+provider's API directly; there is no provider-neutral storage API to use or build.
+
+Core's own features work in either kind of app with no code here: Command Center (KB upload,
+download, scanning, ingestion), the route factories (`createS3DownloadRoute` etc.), `presignUpload` /
+`putS3Object` / `removeS3Object`, and the scan helpers. Their `S3` names are historical.
+
+## S3 apps
+
+- Use `loadS3Client()` / `loadS3Module()` and the presigner loaders from `@wayvo-ai/core/server`.
+  Nothing changes.
+
+## GCS apps
+
+- Use `loadGcsStorage()` from `@wayvo-ai/core/server`: the shared, memoised client. Type it as
+  `GcsStorage`. Never construct your own `Storage`, and never call `loadS3Client` / `getS3Config`;
+  they throw on a GCS deployment.
+- Serving a user-uploaded file: run `assertS3ObjectDownloadAllowed({ bucket, key })`. On allow,
+  **read with `gate.generation`**, i.e. `storage.bucket(bucket).file(key, { generation: gate.generation })`.
+  GCS has no bucket policy enforcing the scan, so without the generation a file replaced after its
+  scan is served. Signed URLs: pass `queryParams: { generation: gate.generation }`. On deny, a set
+  `gate.failure` means storage itself failed (answer 500/503), not "still being scanned".
+- Read with `createReadStream({ decompress: false })` and forward the object's `contentEncoding` as
+  `Content-Encoding`, so lengths and ranges describe the bytes you actually send. Forward only a
+  standard coding (`gzip`, `br`, `deflate`, `zstd`, `compress`); a browser cannot decode anything
+  else, so omit the header then (`buildObjectHeaders` does this for you).
+- Wait for a `response` whose `statusCode` is 2xx, or the stream's first `data` / `end`, before
+  choosing a success status. The SDK emits `response` for a failed request too (before it checks the
+  status) and reports a missing generation or a 403 as a later `error`, so `response` alone is not
+  success.
+- KB video is not available on GCS (Amazon Transcribe reads only `s3://`).
+- Use `parseObjectUri` / `formatObjectUri` from `@wayvo-ai/core/common` for `s3://`, `gs://` and
+  `azure://` URIs.
+
+## Azure apps
+
+- Use `loadAzureBlobStorage()` from `@wayvo-ai/core/server`: the shared, memoised `BlobServiceClient`.
+  Type it as `AzureBlobStorage`. Never construct your own `BlobServiceClient`, and never call
+  `loadS3Client` / `getS3Config` / `loadGcsStorage`; they throw on an Azure deployment.
+- Serving a user-uploaded file: run `assertS3ObjectDownloadAllowed({ bucket, key })`. On allow,
+  **read with `gate.generation`**, i.e.
+  `storage.getContainerClient(bucket).getBlobClient(key).withVersion(gate.generation)`. Azure's
+  generation is the blob `versionId`; without it a file replaced after its scan can be served. On
+  deny, a set `gate.failure` means storage itself failed (answer 500/503), not "still being scanned".
+- **Persist the key a presign returns, not the key you asked for.** A browser-upload presign rewrites
+  the key to a unique physical name (`wayvo-upload/<appId>/<kid>/<uuidv7>/<key>`); the client already
+  uses the returned `entry.key` for later references, and any code that stores the key it originally
+  requested (comments, custom attachment flows) must do the same.
+- **Name-based hooks receive the logical key**, not the rewritten physical one: `authorize`,
+  `isPublicKey`, and `cacheControl`'s function form all decide on the logical key an app's own
+  `buildKey` produced. Anything that identifies a stored object — `resolveObject`, `onScanStatus`,
+  `transform`, `onDeleted` — gets the physical key, with the logical key alongside.
+- **Your own uploader must enforce size/type itself.** A create-only SAS cannot limit them at upload
+  time on Azure, so core's route factories carry a signed upload policy that does this for you; a
+  hand-rolled presign-and-PUT flow outside those factories gets no such enforcement and must check
+  size and content type itself before trusting an uploaded object.
+- **A rejected upload is `UNSCANNABLE`, flagged.** An upload that fails its signed policy is denied
+  with `scanStatus: 'UNSCANNABLE'` and `rejectedUpload: true` on the gate result
+  (`assertS3ObjectDownloadAllowed`); core's download routes answer 422 for it, and `onScanStatus`
+  receives `UNSCANNABLE`. `VirusScanStatus` has no rejected value, so your own status types need no
+  change — check `rejectedUpload` if you want to tell the user the upload itself was refused.
+- **Never grant the app identity tag write.** No *Storage Blob Data Owner*, no shared-key auth in
+  production with the malware-scan gate on — either can forge a clean scan verdict. Use *Storage Blob
+  Data Contributor* + the custom *Wayvo Blob Supplement* role + *Storage Blob Delegator*; see
+  `docs/consumer-setup/azure-storage.md`.
+- KB video is not available on Azure (Amazon Transcribe reads only `s3://`).
+
+## Example (GCS app)
+
+```ts
+import { assertS3ObjectDownloadAllowed, loadGcsStorage } from '@wayvo-ai/core/server';
+
+const gate = await assertS3ObjectDownloadAllowed({ bucket, key });
+if (!gate.allowed) {
+  if (gate.failure) {
+    // Storage failed while reading the verdict: a config/availability problem, not "still being scanned".
+    const status = gate.failure === 'unavailable' ? 503 : 500;
+    return Response.json({ status: 'ERROR', message: 'File storage error' }, { status });
+  }
+  return Response.json({ status: 'ERROR', message: gate.reason }, { status: 403 });
+}
+const storage = await loadGcsStorage();
+const file = storage.bucket(bucket).file(key, { generation: gate.generation });
+const [metadata] = await file.getMetadata(); // 404 here → the approved generation is gone
+const stream = file.createReadStream({ decompress: false });
+```

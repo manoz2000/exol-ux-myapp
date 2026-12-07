@@ -1,0 +1,97 @@
+---
+description: Pattern for workflow integration and custom SSE channels in Command Center
+globs: src/app/(secure)/(cc)/command-center/**/*.{ts,tsx}, src/lib/server/actions/**/*.ts
+alwaysApply: false
+---
+
+# Workflow + SSE Pattern
+
+## Triggering a Workflow from a Server Action
+
+```typescript
+import { triggerWorkflow, publishSSE, type PgPoolClient } from '@wayvo-ai/core/server';
+
+// Inside a server action, pass the same DB client for transactional consistency:
+const result = await triggerWorkflow({
+  workflowId: 'your-workflow-id',
+  userName: session.user.userName,
+  input: { /* workflow input */ },
+  client,  // same transaction
+});
+const executionId = result.executionId;
+```
+
+`triggerWorkflow` only queues the execution (in the caller's transaction when `client` is passed); a
+worker process runs it. Locally, start dev with `WAYVO_SERVER_MODES=web,api,worker` to see it execute.
+
+## Custom SSE Channels
+
+App-specific channels use the `custom:${string}` prefix. The runtime is generic; the type constraint
+is compile-time only.
+
+### Publish (server side)
+```typescript
+await publishSSE(client, `custom:your-channel:${entityId}`, { status: 'updated' });
+```
+
+### Subscribe (client side)
+```typescript
+import { useSSE } from '@wayvo-ai/core/hooks';
+import { invalidateQuery } from '@wayvo-ai/core/client';
+
+useSSE({
+  channels: id ? ([`custom:your-channel:${id}`] as const) : [],
+  onMessage: () => invalidateQuery('yourQuery'),
+  enabled: !!id && status === 'pending',
+});
+```
+
+## Workflow-Callable Actions
+
+Set `workflowCallable: true` on the action's own `defineAction({...})` (there is no separate list):
+```typescript
+export const yourAction = defineAction({
+  name: 'yourActionName',
+  requires: AUTHENTICATED,
+  input: z.tuple([z.string().meta({ title: 'Id' })]),
+  workflowCallable: true,
+  handler: yourHandler,
+});
+```
+A workflow-callable tuple action's elements must each carry a `.meta({ title })` — `registerActions` fails boot otherwise. See `.cursor/rules/action-pattern.mdc` → "Workflow Call Action".
+
+## Tool UI Flicker Prevention
+
+Components showing persisted state (e.g., approved/pending) MUST guard:
+```typescript
+useEffect(() => {
+  if (startLoadingState && !loaded) startLoadingState();
+}, [startLoadingState, loaded]);
+
+// Guard: don't render until state AND DB queries are resolved
+const dbLoading = !!id && query.status !== 'success';
+if (!loaded || dbLoading) {
+  return <Loader2 className="animate-spin" />;
+}
+```
+
+## Workflow Execution Viewer
+
+```typescript
+import { WorkflowExecutionViewerDialog } from '@wayvo-ai/core/ui/workflows';
+
+<WorkflowExecutionViewerDialog
+  executionId={executionId}
+  workflowId={WORKFLOW_ID}
+  onClose={() => setShowViewer(false)}
+/>
+```
+
+## Key Gotchas
+
+- The workflow Call Action step (`callActionStep`) uses `newClient()`: a separate connection that
+  commits independently of anything else.
+- `WorkflowExecutionsDS` filters by `app_id` AND `scheduler_id`; both must match for a query to find
+  an execution.
+- `publishSSE` is a `pg_notify` inside the caller's transaction, so it is delivered only on COMMIT,
+  atomically with the data change.

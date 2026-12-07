@@ -1,0 +1,174 @@
+---
+description: Release feature flags — defineFlag, isFlagEnabled, useFlag, ServerPageItem.flag
+globs: src/**/*.ts,src/**/*.tsx
+alwaysApply: false
+---
+
+# Release feature flags
+
+A release flag lets a change be merged and deployed everywhere while staying hidden. An `admin`
+turns it on per environment at `/admin/settings/flags`, for everyone or for a role/user allowlist,
+with no redeploy. State lives in `wv_feature_flags`, keyed by `app_id`; each environment has its own
+database, so a row is per environment.
+
+## One-time setup in this app
+
+1. Run core's `migrations/*_feature_flags.sql`. It arrives on `pnpm install` — this app's
+   `postinstall` (`scripts/post-install.js`) copies every core migration into `migrations/` and
+   skips files the app already has, so nothing is copied by hand. Run `pnpm migrate` (or let app
+   startup apply it). Until it has run, flags fall back to their code defaults and the server logs
+   one warning. Once the table exists, the flag decisions are loaded at boot, and a database error
+   while loading them fails boot (core's `docs/consumer-setup/boot-upgrade.md`).
+   Boot never writes the table: a row exists only once an admin decided something.
+2. Add the admin page — consumers do not inherit core's routes:
+
+```tsx
+// src/app/(secure)/admin/settings/flags/page.tsx
+import { FeatureFlagsPage } from '@wayvo-ai/core/ui/admin';
+
+export default function Page() {
+  return <FeatureFlagsPage />;
+}
+```
+
+   The sidebar entry stays hidden until the app registers its first flag, so add this page in the
+   same PR as that flag. The page lists the flags declared in code merged with the admins'
+   decisions. "Use default" deletes the decision, so the flag follows its code default again; a
+   stored decision whose flag left the code is shown under "Show flags not in code" with a "Delete"
+   action. Delete one only when no rollback to a build that still has the gate is possible — that
+   build would start the flag from its default (off).
+3. Nothing to set for local dev: flags are OFF by default everywhere, `pnpm dev` included, so you
+   see what UAT and PROD will show. Turn a flag on for yourself at `/admin/settings/flags` →
+   "Who sees it" → "Include me" → "Save and turn on". (`WAYVO_FLAGS_DEFAULT_ON=true` exists as an
+   opt-in blanket ON for a shared DEV instance; leave it unset unless you want that.)
+4. Add the flag-debt test below.
+
+## Declare
+
+```ts
+// src/lib/server/init/flags.ts — already in this app; `APP_FLAGS` starts out empty
+import { defineFlag, type FlagDefinition } from '@wayvo-ai/core/common';
+
+export const newInvoiceGrid = defineFlag({
+  key: 'acme.new_invoice_grid',
+  description: 'v9 grid on the invoice list',
+  owner: 'billing-team',
+  removeBy: '2027-03-01',
+});
+
+export const APP_FLAGS = [newInvoiceGrid] satisfies FlagDefinition[];
+```
+
+```ts
+// src/lib/server/init/server-config.ts
+import { APP_FLAGS } from './flags';
+export const serverConfig: ServerConfig = { …, flags: APP_FLAGS };
+```
+
+Key format `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$`, at most 128 characters. An app's keys must NOT
+start with `core.`. `description`, `owner` and `removeBy` (`YYYY-MM-DD`) are required. A bad
+definition fails boot.
+
+## Gate
+
+```ts
+// Server: actions, routes, jobs. Synchronous.
+import { assertFlagEnabled, isFlagEnabled } from '@wayvo-ai/core/server';
+if (isFlagEnabled('acme.new_invoice_grid', session)) { … }
+assertFlagEnabled('acme.new_invoice_grid', session); // throws UserError
+
+// Client
+import { Flag, useFlag } from '@wayvo-ai/core/ui/components';
+const on = useFlag('acme.new_invoice_grid');
+
+// Sidebar: removes the page AND denies its URL while off
+{ title: 'Invoices v2', pagePath: '/invoices-v2', icon: 'Receipt', requires: AUTHENTICATED, flag: 'acme.new_invoice_grid' }
+```
+
+Gate the server path as well as the client. The client's flags date from its last `getUserSession`;
+the server decides.
+
+## Typed keys (opt in once per app)
+
+Add this file and every key the app passes to core is checked against the flags it declares, with
+autocomplete. The point is REMOVAL: deleting a `defineFlag` then turns each forgotten
+`useFlag('…')` / `isFlagEnabled('…')` / `flag:` into a compile error. Without it a leftover gate is
+simply off forever — on the client with no warning at all — and the released feature disappears.
+
+```ts
+// src/types/flags.d.ts — already in this app
+import type { APP_FLAGS } from '@/lib/server/init/flags';
+
+declare module '@wayvo-ai/core/common' {
+  interface FlagKeyRegistry {
+    keys: (typeof APP_FLAGS)[number]['key'];
+  }
+}
+```
+
+- Nothing to maintain by hand: the union comes from `APP_FLAGS`. Do NOT annotate it
+  `const APP_FLAGS: FlagDefinition[] = […]` — that widens every key to `string` and silently turns
+  the checking off again. Keep `satisfies FlagDefinition[]`, which checks the list without widening
+  it (an empty list needs it: a bare `[]` has no usable type).
+- Core's own flags are included by their exact keys. A gate on a `core.*` flag that a later core
+  removes stops compiling when you bump core.
+- An app with the file and an empty `APP_FLAGS` accepts only core's keys. Until the file exists,
+  `FlagKey` is plain `string` and nothing changes.
+- A key held in a `string` variable needs a cast: `isFlagEnabled(key as FlagKey, session)`
+  (`FlagKey` is exported from `@wayvo-ai/core/common`). Prefer the literal.
+- **Typecheck cold.** Make the script `tsc --noEmit --incremental false`. With `incremental: true`
+  the compiler re-checks only files it thinks a change reaches, and it does not connect a removed
+  flag to a `useFlag('…')` in another file (the key type arrives through a module augmentation on
+  a barrel the caller never imports). A warm run then passes with the stale gate in place; a cold
+  run — CI — fails. TS 7's cold run is a few seconds.
+
+## Rules
+
+- **Flags hide behavior, not schema.** A merged migration runs in every environment. DDL released
+  behind a flag must be additive: add columns and tables now, drop the old ones in a later release.
+- **Temporary.** `removeBy` is required and the flag-debt test fails once it passes — on whatever
+  PR runs that day. Remove the flag and the old code path, or move the date on purpose.
+- **Not for permanent or paid features.** Those are `features.*`, set per instance from the deploy
+  portal, or a profile option (`.cursor/rules/profile-options.mdc`) — a permanent, typed, per-level
+  setting.
+- **Not a security boundary.** Access control stays on permissions (`requires`, `authorize`).
+  Propagation is eventual: about a second normally, up to a minute when a server's listener is down.
+- **Never at module scope.** `isFlagEnabled` in a top-level `const` or while building `teams` runs
+  before the registry exists: it logs an error and returns `false`. Use `flag:` on the page entry.
+- **No session + an allowlist = off, and that includes background jobs.** The admin page only lets
+  an allowlist name roles and users that exist; role targeting matches the session's ACTIVE role
+  codes, and `user` / `all_users` in a flag's role list do not match everyone. A job session holds
+  no role the allowlist names, so a job sees a flag only when it is on for EVERYONE (or pinned by
+  `WAYVO_FLAGS`). Gate job code on a flag only when that is acceptable.
+- The key literal in `useFlag('…')` ships in the client bundle. A key name must not carry a secret.
+
+## Precedence
+
+1. `setFlagsForTests` (tests only)
+2. `WAYVO_FLAGS="key=on,other=off"` — kill switch, ignores allowlists
+3. the administrator's decision: a `wv_feature_flags` row with `enabled` set (a row with
+   `enabled = NULL`, which 1.x apps still write, is no decision)
+4. `WAYVO_FLAGS_DEFAULT_ON=true ? true : (defaultValue ?? false)`
+
+## Flag-debt test (copy this)
+
+```ts
+// src/lib/server/init/__tests__/flag-debt.test.ts
+import { describe, expect, it } from 'vitest';
+import { APP_FLAGS } from '../flags';
+
+describe('release flags', () => {
+  it('have no flag past its removeBy date', () => {
+    const today = new Date().toISOString().slice(0, 10);
+    expect(APP_FLAGS.filter((flag) => flag.removeBy < today).map((flag) => `${flag.key} (${flag.owner})`)).toEqual([]);
+  });
+});
+```
+
+## Tests
+
+```ts
+import { resetFlagsForTests, setFlagsForTests } from '@wayvo-ai/core/server';
+beforeEach(() => setFlagsForTests({ 'acme.new_invoice_grid': true }));
+afterEach(() => resetFlagsForTests());
+```
